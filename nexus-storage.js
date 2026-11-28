@@ -1763,6 +1763,18 @@
        Number(manifest.sourceWorkspaceRevision)!==workspaceRevision){
       return {ok:false,reason:'workspace_outbox_projection_not_current',boundCount:0};
     }
+    const cursor=await transaction(['migrationMeta'],'readonly',(tx,set)=>{
+      const request=tx.objectStore('migrationMeta').get(entityDeltaCursorKey(owner));
+      request.onsuccess=()=>set(request.result||null);
+      request.onerror=()=>{try{tx.abort();}catch(_){}};
+    });
+    if(cursor&&(cursor.key!==entityDeltaCursorKey(owner)||cursor.ownerId!==owner||
+       cursor.protocolVersion!==1||cursor.generation!==manifest.activeGeneration||
+       cursor.workspaceRevision===null||cursor.workspaceRevision===undefined||
+       !Number.isSafeInteger(Number(cursor.workspaceRevision))||
+       Number(cursor.workspaceRevision)>workspaceRevision)){
+      return {ok:false,reason:'workspace_outbox_cursor_mismatch',boundCount:0};
+    }
     const range=entityPrefixRange(workspaceOperationOutboxPrefix(owner));
     if(!range)return {ok:false,reason:'workspace_outbox_key_range_unavailable',boundCount:0};
     const rows=await transaction(['outbox'],'readonly',(tx,set)=>{
@@ -1773,34 +1785,62 @@
     if(rows.length>MAX_PENDING_WORKSPACE_OPERATIONS){
       return {ok:false,reason:'workspace_outbox_limit_exceeded',boundCount:0};
     }
-    const candidates=rows.filter(row=>row&&row.kind==='workspace-operation'&&row.ownerId===owner&&
-      row.recordVersion===1&&row.protocolVersion===1&&row.generation===null&&
-      row.deliveryState==='recovery_required'&&Number(row.attemptCount)===0&&
-      row.targetRevision===null&&row.acknowledgement===null);
+    const byId=new Map(rows.filter(row=>row&&row.kind==='workspace-operation'&&row.ownerId===owner&&
+      typeof row.operationId==='string').map(row=>[row.operationId,row]));
+    const pool=rows.filter(row=>row&&row.kind==='workspace-operation'&&row.ownerId===owner&&
+      row.recordVersion===1&&row.protocolVersion===1&&
+      (row.deliveryState==='pending'||row.deliveryState==='recovery_required')&&
+      Number(row.attemptCount)===0&&row.targetRevision===null&&row.acknowledgement===null&&
+      row.generation!==manifest.activeGeneration&&
+      row.workspaceRevision!==null&&row.workspaceRevision!==undefined&&
+      Number.isSafeInteger(Number(row.workspaceRevision))&&Number(row.workspaceRevision)<=workspaceRevision&&
+      Array.isArray(row.dependsOn));
+    const candidateIds=new Set(pool.map(row=>row.operationId));
+    // Rebind only an entirely unattempted dependency chain. If any dependency is
+    // missing or belongs to a different generation, keep the whole dependent chain
+    // parked for explicit reconciliation instead of silently changing its lineage.
+    let changed=true;
+    while(changed){
+      changed=false;
+      for(const row of pool){
+        if(!candidateIds.has(row.operationId))continue;
+        const safeDependencies=row.dependsOn.every(dependencyId=>{
+          const dependency=byId.get(dependencyId);
+          return !!dependency&&(
+            dependency.generation===manifest.activeGeneration||
+            candidateIds.has(dependencyId)
+          );
+        });
+        if(!safeDependencies){candidateIds.delete(row.operationId);changed=true;}
+      }
+    }
+    const candidates=pool.filter(row=>candidateIds.has(row.operationId));
     if(!candidates.length)return {ok:true,boundCount:0,generation:manifest.activeGeneration};
     const prepared=[];
     for(const row of candidates){
       const operation={ownerId:owner,operationId:row.operationId,generation:manifest.activeGeneration,
         operationType:row.operationType,payloadVersion:row.payloadVersion,
         baseRevision:row.baseRevision,sequence:row.sequence,
-        dependsOn:Array.isArray(row.dependsOn)?row.dependsOn:[],payload:row.payload,
+        dependsOn:row.dependsOn,payload:row.payload,
         changes:Array.isArray(row.changes)?row.changes:null,
         trackerRoot:isRecord(row.trackerRoot)?row.trackerRoot:null,
         featureRoot:isRecord(row.featureRoot)?row.featureRoot:null,
         replaceEntities:row.replaceEntities===true};
       prepared.push({key:row.key,operationId:row.operationId,priorHash:row.requestHash,
+        priorGeneration:row.generation,
         requestHash:await fingerprintWorkspaceOperation(operation)});
     }
     return transaction(['migrationMeta',WORKSPACES,'outbox'],'readwrite',(tx,set)=>{
       const meta=tx.objectStore('migrationMeta'),workspaces=tx.objectStore(WORKSPACES),
         outbox=tx.objectStore('outbox');
       const manifestRequest=meta.get(entityManifestKey(owner)),
+        cursorRequest=meta.get(entityDeltaCursorKey(owner)),
         workspaceRequest=workspaces.get(workspaceKey(owner)),
         rowsRequest=outbox.getAll(range,MAX_PENDING_WORKSPACE_OPERATIONS+1);
-      const values={manifest:null,workspace:null,rows:null};let remaining=3;
+      const values={manifest:null,cursor:null,workspace:null,rows:null};let remaining=4;
       const finish=()=>{
         remaining--;if(remaining!==0)return;
-        const currentManifest=values.manifest,currentWorkspace=values.workspace;
+        const currentManifest=values.manifest,currentWorkspace=values.workspace,currentCursor=values.cursor;
         const currentRevision=currentWorkspace&&validWorkspaceRow(currentWorkspace,owner)
           ?(currentWorkspace.workspaceRevision!==null&&currentWorkspace.workspaceRevision!==undefined&&
               Number.isSafeInteger(Number(currentWorkspace.workspaceRevision))
@@ -1808,19 +1848,27 @@
             :(currentWorkspace.revision!==null&&currentWorkspace.revision!==undefined&&
               Number.isSafeInteger(Number(currentWorkspace.revision))?Number(currentWorkspace.revision):null))
           :null;
+        const cursorStillValid=!currentCursor||
+          (currentCursor.key===entityDeltaCursorKey(owner)&&currentCursor.ownerId===owner&&
+           currentCursor.protocolVersion===1&&currentCursor.generation===manifest.activeGeneration&&
+           currentCursor.workspaceRevision!==null&&currentCursor.workspaceRevision!==undefined&&
+           Number.isSafeInteger(Number(currentCursor.workspaceRevision))&&
+           Number(currentCursor.workspaceRevision)<=workspaceRevision);
         if(!currentManifest||currentManifest.ownerId!==owner||currentManifest.status!=='ready'||
            currentManifest.activeGeneration!==manifest.activeGeneration||
            Number(currentManifest.sourceWorkspaceRevision)!==workspaceRevision||
-           currentRevision!==workspaceRevision||values.rows.length>MAX_PENDING_WORKSPACE_OPERATIONS){
+           currentRevision!==workspaceRevision||!cursorStillValid||
+           values.rows.length>MAX_PENDING_WORKSPACE_OPERATIONS){
           try{tx.abort();}catch(_){}return;
         }
         const currentByKey=new Map(values.rows.map(row=>[row&&row.key,row]));
         for(const item of prepared){
           const row=currentByKey.get(item.key);
           if(!row||row.ownerId!==owner||row.operationId!==item.operationId||
-             row.recordVersion!==1||row.protocolVersion!==1||row.generation!==null||
-             row.deliveryState!=='recovery_required'||Number(row.attemptCount)!==0||
-             row.targetRevision!==null||row.acknowledgement!==null||row.requestHash!==item.priorHash){
+             row.recordVersion!==1||row.protocolVersion!==1||row.generation!==item.priorGeneration||
+             (row.deliveryState!=='pending'&&row.deliveryState!=='recovery_required')||
+             Number(row.attemptCount)!==0||row.targetRevision!==null||
+             row.acknowledgement!==null||row.requestHash!==item.priorHash){
             try{tx.abort();}catch(_){}return;
           }
           outbox.put({...row,generation:manifest.activeGeneration,requestHash:item.requestHash,
@@ -1829,9 +1877,10 @@
         set({ok:true,boundCount:prepared.length,generation:manifest.activeGeneration});
       };
       manifestRequest.onsuccess=()=>{values.manifest=manifestRequest.result||null;finish();};
+      cursorRequest.onsuccess=()=>{values.cursor=cursorRequest.result||null;finish();};
       workspaceRequest.onsuccess=()=>{values.workspace=workspaceRequest.result||null;finish();};
       rowsRequest.onsuccess=()=>{values.rows=rowsRequest.result||[];finish();};
-      for(const request of [manifestRequest,workspaceRequest,rowsRequest]){
+      for(const request of [manifestRequest,cursorRequest,workspaceRequest,rowsRequest]){
         request.onerror=()=>{try{tx.abort();}catch(_){}};
       }
     });
