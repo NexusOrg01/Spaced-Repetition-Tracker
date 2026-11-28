@@ -3293,16 +3293,34 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
       {key:'recall.study.features.v1',value:JSON.stringify(features)}
     ],{workspaceOperations:[]});
     await durable;
-    return api.syncWorkspaceEntities(owner,null,{
-      trackerSnapshotJson:JSON.stringify(state),featureSnapshotJson:JSON.stringify(features),
-      replace:true,durablePromise:durable
-    });
+    let projection=await api.readWorkspaceEntities(owner);
+    if(!projection){
+      await api.migrateWorkspaceEntities(owner,state,features,{expectedRevision:api.getStatus().revision});
+      projection=await api.readWorkspaceEntities(owner);
+    }
+    return {ownerId:owner,projection};
   };
 
+  // Import/undo/reset-style replacement is valid before a Delta outbox exists.
+  // It must publish a new generation and rebind the unattempted durable envelope.
+  const replacementState=clone(stateA);
+  replacementState.topics[0].name='Restored topic A';
+  const replacementFeatures=clone(featuresA);
+  replacementFeatures.papers.push({id:'paper-A1',title:'Imported paper'});
+  const replacementCommit=await commitAndSync(loaded.api,queue,localStorage,ownerA,
+    replacementState,replacementFeatures,null,true);
+  const replacementOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(replacementOutbox.ok,true);
+  assert.equal(replacementOutbox.operations.length,1);
+  assert.equal(replacementOutbox.operations[0].operationId,replacementCommit.result.operation.operationId);
+  assert.equal(replacementOutbox.operations[0].replaceEntities,true);
+  assert.notEqual(replacementOutbox.operations[0].generation,initialProjection.generation,
+    'a replacement save must be rebound to the newly verified entity generation');
+  assert.equal(replacementOutbox.operations[0].payload.state.topics[0].name,'Restored topic A');
+
   // Real app-core review semantics: topic schedule and history row enter one
-  // commitWorkspace call, which atomically persists both snapshots and the
-  // versioned owner-scoped operation envelope.
-  const reviewedState=clone(stateA);
+  // commitWorkspace call, atomically persisting both snapshots and one envelope.
+  const reviewedState=clone(replacementState);
   reviewedState.topics[0].name='Reviewed topic A';
   reviewedState.topics[0].reviewCount=1;
   const reviewEntry={id:'review-A1',topicId:'topic-A',rating:4,reviewedAt:'2026-11-29',
@@ -3312,7 +3330,7 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     {collection:'topics',id:'topic-A',operation:'put',position:0,value:reviewedState.topics[0]},
     {collection:'history',id:'review-A1',operation:'put',position:0,value:reviewEntry}
   ];
-  const reviewCommit=await commitAndSync(loaded.api,queue,localStorage,ownerA,reviewedState,featuresA,reviewChanges,false);
+  const reviewCommit=await commitAndSync(loaded.api,queue,localStorage,ownerA,reviewedState,replacementFeatures,reviewChanges,false);
   const reviewSnapshot=await loaded.api.getWorkspace(ownerA);
   assert.equal(reviewSnapshot.state.topics[0].name,'Reviewed topic A');
   assert.equal(reviewSnapshot.state.history[0].id,'review-A1');
@@ -3326,14 +3344,15 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.equal(reviewOutbox.operations[0].ownerId,ownerA);
   assert.equal(reviewOutbox.operations[0].recordVersion,1);
   assert.equal(reviewOutbox.operations[0].protocolVersion,1);
-  assert.equal(reviewOutbox.operations[0].generation,initialProjection.generation);
+  assert.equal(reviewOutbox.operations[0].generation,replacementOutbox.operations[0].generation);
   assert.equal(reviewOutbox.operations[0].workspaceRevision,reviewSnapshot.workspaceRevision);
   assert.deepEqual(reviewOutbox.operations[0].changes.map(change=>change.collection),['topics','history']);
   assert.match(reviewOutbox.operations[0].requestHash,/^[a-f0-9]{64}$/);
+  assert.deepEqual(reviewOutbox.operations[0].supersededOperationIds,[replacementCommit.result.operation.operationId]);
 
   // Study Hub uses the same atomic save path; a newer unattempted snapshot may
-  // supersede the earlier one, but must record the exact superseded operation ID.
-  const hubFeatures=clone(featuresA);
+  // supersede the review snapshot while preserving its exact predecessor ID.
+  const hubFeatures=clone(replacementFeatures);
   const journalEntry={id:'journal-A1',title:'Study Hub journal',date:'2026-11-29',content:'Durable entry'};
   hubFeatures.journal.push(journalEntry);
   const hubChanges=[{collection:'journal',id:'journal-A1',operation:'put',position:0,value:journalEntry}];
@@ -3345,34 +3364,16 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.deepEqual(hubOutbox.operations[0].supersededOperationIds,[reviewCommit.result.operation.operationId]);
   assert.equal(hubOutbox.operations[0].payload.featureState.journal[0].id,'journal-A1');
 
-  // Import/undo/reset-style replacement must rebuild the projection, then bind
-  // an unattempted envelope to the newly published generation without changing
-  // its operation identity or discarding its payload.
-  const replacementState=clone(reviewedState);
-  replacementState.topics[0].name='Restored topic A';
-  replacementState.history[0].note='Replacement snapshot';
-  const replacementFeatures=clone(hubFeatures);
-  replacementFeatures.papers.push({id:'paper-A1',title:'Imported paper'});
-  const replacementCommit=await commitAndSync(loaded.api,queue,localStorage,ownerA,
-    replacementState,replacementFeatures,null,true);
-  const replacementOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
-  assert.equal(replacementOutbox.ok,true);
-  assert.equal(replacementOutbox.operations.length,1);
-  assert.equal(replacementOutbox.operations[0].operationId,replacementCommit.result.operation.operationId);
-  assert.equal(replacementOutbox.operations[0].replaceEntities,true);
-  assert.notEqual(replacementOutbox.operations[0].generation,initialProjection.generation,
-    'a replacement save must be rebound to the newly verified entity generation');
-  assert.equal(replacementOutbox.operations[0].payload.state.topics[0].name,'Restored topic A');
-
   // Inject a transaction failure through the actual queue API. Snapshot,
-  // legacy queue and operation envelope must all roll back together; only an
-  // explicit retry may make the edit durable.
+  // legacy queue and operation envelope must all roll back together.
   const beforeFailure=await loaded.api.getWorkspace(ownerA);
   const beforeFailureOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
-  const failedState=clone(replacementState);
+  const durableLegacyQueueBefore=native.getItem(queue.KEY);
+  const failedState=clone(reviewedState);
   failedState.topics[0].name='This write must roll back';
+  const failedChanges=[{collection:'topics',id:'topic-A',operation:'put',position:0,value:failedState.topics[0]}];
   const failedStage=stageWorkspaceCommit(loaded.api,queue,localStorage,ownerA,
-    failedState,replacementFeatures,null,true);
+    failedState,hubFeatures,failedChanges,false);
   idb.failNextWrite=true;
   await assert.rejects(failedStage.result.durablePromise,/Synthetic IndexedDB quota\/transaction failure/,
     'the integrated queue commit must expose the failed atomic IndexedDB transaction');
@@ -3383,25 +3384,30 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.deepEqual(afterFailureOutbox.operations.map(item=>item.operationId),
     beforeFailureOutbox.operations.map(item=>item.operationId),
     'a failed integrated transaction must not create an orphan workspace-operation envelope');
+  assert.equal(native.getItem(queue.KEY),durableLegacyQueueBefore,
+    'a failed integrated transaction must not persist an orphan legacy snapshot queue update');
   assert.equal(queue.getPending(localStorage,ownerA).payload.state.topics[0].name,'This write must roll back',
     'the in-memory legacy queue may retain the retry candidate without claiming it was durable');
   const retryResult=await loaded.api.flush();
   assert.equal(retryResult.durable,true,'a failed local transaction must remain retryable');
-  const retrySync=await loaded.api.syncWorkspaceEntities(ownerA,null,{
-    trackerSnapshotJson:JSON.stringify(failedState),featureSnapshotJson:JSON.stringify(replacementFeatures),
-    replace:true,durablePromise:Promise.resolve(retryResult)
+  const retrySync=await loaded.api.syncWorkspaceEntities(ownerA,failedChanges,{
+    trackerRoot:rootsFor(failedState,hubFeatures).trackerRoot,
+    featureRoot:rootsFor(failedState,hubFeatures).featureRoot,
+    trackerSnapshotJson:JSON.stringify(failedState),featureSnapshotJson:JSON.stringify(hubFeatures),
+    replace:false,durablePromise:Promise.resolve(retryResult)
   });
   assert.equal(retrySync.ownerId,ownerA);
   const retryOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
   assert.equal(retryOutbox.ok,true);
   assert.equal(retryOutbox.operations.length,1);
   assert.equal(retryOutbox.operations[0].payload.state.topics[0].name,'This write must roll back');
+  assert.deepEqual(retryOutbox.operations[0].supersededOperationIds,[hubCommit.result.operation.operationId]);
 
-  // A→B→A account switching must reveal only the matching owner's workspace
-  // and retain the separate pending operation for each account.
+  // A→B→A account switching must reuse each owner's own projection and never
+  // force a normal replacement over a pending Delta outbox.
   const stateB=makeState('topic-B','Initial B'),featuresB=makeFeatures();
   const switchB=await switchOwner(loaded.api,localStorage,ownerB,stateB,featuresB);
-  assert.ok(switchB&&switchB.ownerId===ownerB,'A→B must publish B’s own local projection');
+  assert.ok(switchB.projection&&switchB.projection.generation,'first-time B must establish its own projection');
   const bState=clone(stateB);
   bState.topics[0].name='B durable edit';
   const bChanges=[{collection:'topics',id:'topic-B',operation:'put',position:0,value:bState.topics[0]}];
@@ -3411,14 +3417,16 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.deepEqual(bRead.operations.map(item=>item.operationId),[bCommit.result.operation.operationId],
     'account B must read only its own integrated durable operation');
 
-  const returnA=await switchOwner(loaded.api,localStorage,ownerA,failedState,replacementFeatures);
-  assert.ok(returnA&&returnA.ownerId===ownerA,'B→A must restore A’s owner-scoped projection');
+  const returnA=await switchOwner(loaded.api,localStorage,ownerA,failedState,hubFeatures);
+  assert.ok(returnA.projection&&returnA.projection.generation,'B→A must reuse A’s owner-scoped projection');
+  const crossAccountRead=await loaded.api.readWorkspacePendingOperations(ownerB);
+  assert.equal(crossAccountRead.ok,false,'an inactive account must not read another session’s workspace outbox');
   const aReturn=await loaded.api.readWorkspacePendingOperations(ownerA);
   assert.equal(aReturn.ok,true);
   assert.deepEqual(aReturn.operations.map(item=>item.operationId),[retryOutbox.operations[0].operationId],
     'returning to A must recover A’s own durable operation without B data');
   const returnB=await switchOwner(loaded.api,localStorage,ownerB,bState,featuresB);
-  assert.ok(returnB&&returnB.ownerId===ownerB,'A→B must remain repeatable');
+  assert.ok(returnB.projection&&returnB.projection.generation,'A→B must reuse B’s separate projection');
   const bReturn=await loaded.api.readWorkspacePendingOperations(ownerB);
   assert.equal(bReturn.ok,true);
   assert.deepEqual(bReturn.operations.map(item=>item.operationId),[bCommit.result.operation.operationId],
@@ -3442,13 +3450,13 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.equal(await loaded.api.getWorkspace(ownerB),null,'deleted account workspace snapshots must be removed');
   const afterDeleteB=await loaded.api.readWorkspacePendingOperations(ownerB);
   assert.equal(afterDeleteB.ok,false,'a deleted owner must remain fenced from workspace-outbox reads');
-  await switchOwner(loaded.api,localStorage,ownerA,failedState,replacementFeatures);
+  await switchOwner(loaded.api,localStorage,ownerA,failedState,hubFeatures);
   const afterDeleteA=await loaded.api.readWorkspacePendingOperations(ownerA);
   assert.equal(afterDeleteA.ok,true,'deleting B must not remove A’s durable operation');
   assert.deepEqual(afterDeleteA.operations.map(item=>item.operationId),[retryOutbox.operations[0].operationId]);
 
-  // Cursor validation is owner/generation bound. A stale cursor must block the
-  // workspace operation reader until the exact current generation is restored.
+  // Cursor and generation checks are owner-bound. A stale cursor or stale
+  // envelope generation must block reads rather than being silently replayed.
   const initializedCursor=await loaded.api.initializeWorkspaceEntityDeltaCursor(
     ownerA,0,'dla10b-integrated-baseline',true);
   assert.equal(initializedCursor.ok,true);
@@ -3459,9 +3467,19 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const cursorRecord=initializedCursor.cursor;
   migrationMeta.set(cursorRecord.key,{...cursorRecord,generation:'stale-dla10b-generation'});
   const staleCursorRead=await loaded.api.readWorkspacePendingOperations(ownerA);
-  assert.equal(staleCursorRead.ok,false,'workspace operations must fail closed when the owner cursor generation differs');
+  assert.equal(staleCursorRead.ok,false);
   assert.equal(staleCursorRead.reason,'workspace_outbox_cursor_mismatch');
   migrationMeta.set(cursorRecord.key,cursorRecord);
+  const outboxRows=idb.databases.get('nexus-workspace-v1').stores.get('outbox');
+  const aEnvelope=afterDeleteA.operations[0];
+  const aEnvelopeKey='workspace-operation-outbox:'+encodeURIComponent(ownerA)+':'+aEnvelope.operationId;
+  outboxRows.set(aEnvelopeKey,{...outboxRows.get(aEnvelopeKey),generation:'stale-dla10b-generation'});
+  idb.sortedKeys.delete(outboxRows);
+  const staleGenerationRead=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(staleGenerationRead.ok,false);
+  assert.equal(staleGenerationRead.reason,'workspace_outbox_generation_mismatch');
+  outboxRows.set(aEnvelopeKey,{...outboxRows.get(aEnvelopeKey),generation:aEnvelope.generation});
+  idb.sortedKeys.delete(outboxRows);
 
   // Reload must reconstruct both the legacy queue and the versioned envelope
   // from durable storage; neither may depend on the old page's in-memory state.
@@ -3478,12 +3496,12 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   // predecessor referenced by an attempted operation must not be discarded.
   const stateC=makeState('topic-C','C0'),featuresC=makeFeatures();
   const reloadedStorage=reloaded.context.window.localStorage;
-  await switchOwner(reloaded.api,reloadedStorage,ownerC,stateC,featuresC);
+  const switchC=await switchOwner(reloaded.api,reloadedStorage,ownerC,stateC,featuresC);
+  assert.ok(switchC.projection&&switchC.projection.generation);
   const c1State=clone(stateC);c1State.topics[0].name='C1';
   const c1=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerC,c1State,featuresC,[
     {collection:'topics',id:'topic-C',operation:'put',position:0,value:c1State.topics[0]}
   ],false);
-  const outboxRows=idb.databases.get('nexus-workspace-v1').stores.get('outbox');
   const c1Key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c1.result.operation.operationId;
   const c1Envelope=clone(outboxRows.get(c1Key));
   assert.ok(c1Envelope,'the first bounded-queue operation must be durable');
