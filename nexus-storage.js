@@ -4229,7 +4229,10 @@
             // The generation is captured before hashing, then rechecked inside the
             // snapshot/outbox transaction. A concurrent recovery or generation swap
             // aborts this save instead of binding the operation to a stale projection.
-            if(currentGeneration!==operation.generation){failed=true;try{tx.abort();}catch(_){}return;}
+            if(currentGeneration!==operation.generation){
+              if(operation.ownerId!==committedOwnerId){complete();return;}
+              failed=true;try{tx.abort();}catch(_){}return;
+            }
             const rawWorkspaceRevision=workspaceRow&&validWorkspaceRow(workspaceRow,operation.ownerId)
               ?(workspaceRow.workspaceRevision!==null&&workspaceRow.workspaceRevision!==undefined&&
                   Number.isSafeInteger(Number(workspaceRow.workspaceRevision))
@@ -4248,7 +4251,10 @@
               const key=workspaceOperationOutboxKey(operation.ownerId,operation.operationId);
               const same=rows.find(row=>row.operationId===operation.operationId);
               if(same){
-                if(same.requestHash!==operation.requestHash){failed=true;try{tx.abort();}catch(_){}return;}
+                if(same.requestHash!==operation.requestHash){
+                  if(operation.ownerId!==committedOwnerId){complete();return;}
+                  failed=true;try{tx.abort();}catch(_){}return;
+                }
                 complete();return;
               }
               // Preserve every operation that has been attempted or has a non-pending
