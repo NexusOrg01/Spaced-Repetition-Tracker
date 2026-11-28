@@ -1682,7 +1682,11 @@
       }
     });
     if(!enabled||committedOwnerId!==owner||entityRemovalOwners.has(owner))return {ok:false,reason:'workspace_outbox_owner_changed'};
-    const rows=(snapshot.rows||[]).filter(row=>row&&row.kind==='workspace-operation'&&row.ownerId===owner);
+    const rawRows=snapshot.rows||[];
+    if(rawRows.some(row=>!row||row.kind!=='workspace-operation'||row.ownerId!==owner)){
+      return {ok:false,ownerId:owner,reason:'workspace_outbox_invalid_owner_record',operations:rawRows};
+    }
+    const rows=rawRows;
     const unresolved=rows.filter(row=>row.deliveryState!=='acknowledged');
     if(!unresolved.length)return {ok:true,ownerId:owner,operations:[],hasMore:false};
     const failRead=(reason)=>({ok:false,ownerId:owner,reason,operations:unresolved});
@@ -1693,9 +1697,11 @@
       return failRead('workspace_outbox_generation_unavailable');
     }
     if(!validWorkspaceRow(workspace,owner))return failRead('workspace_outbox_workspace_unavailable');
-    const workspaceRevision=Number.isSafeInteger(Number(workspace.workspaceRevision))
+    const workspaceRevision=workspace.workspaceRevision!==null&&workspace.workspaceRevision!==undefined&&
+      Number.isSafeInteger(Number(workspace.workspaceRevision))
       ?Number(workspace.workspaceRevision)
-      :(Number.isSafeInteger(Number(workspace.revision))?Number(workspace.revision):null);
+      :(workspace.revision!==null&&workspace.revision!==undefined&&
+        Number.isSafeInteger(Number(workspace.revision))?Number(workspace.revision):null);
     const projectionRevision=Number(manifest.sourceWorkspaceRevision);
     if(!Number.isSafeInteger(workspaceRevision)||!Number.isSafeInteger(projectionRevision)||
        projectionRevision>workspaceRevision||
@@ -1706,7 +1712,13 @@
     if(cursor){
       const publishRevision=Number(cursor.publishRevision),remoteHeadRevision=Number(cursor.remoteHeadRevision),
         acknowledgedSequence=Number(cursor.acknowledgedSequence);
-      if(cursor.ownerId!==owner||cursor.generation!==manifest.activeGeneration||
+      const cursorWorkspaceRevision=cursor.workspaceRevision!==null&&cursor.workspaceRevision!==undefined
+        ?Number(cursor.workspaceRevision):NaN;
+      if(cursor.key!==entityDeltaCursorKey(owner)||cursor.ownerId!==owner||cursor.protocolVersion!==1||
+         cursor.generation!==manifest.activeGeneration||
+         !Number.isSafeInteger(cursorWorkspaceRevision)||cursorWorkspaceRevision<0||
+         cursorWorkspaceRevision>workspaceRevision||
+         typeof cursor.snapshotUpdatedAt!=='string'||!cursor.snapshotUpdatedAt||
          !Number.isSafeInteger(publishRevision)||publishRevision<0||
          !Number.isSafeInteger(remoteHeadRevision)||remoteHeadRevision<publishRevision||
          !Number.isSafeInteger(acknowledgedSequence)||acknowledgedSequence<0||
@@ -1722,7 +1734,9 @@
     for(const row of operations){
       if(row.recordVersion!==1||row.protocolVersion!==1)return failRead('workspace_outbox_unsupported_version');
       if(row.generation!==manifest.activeGeneration)return failRead('workspace_outbox_generation_mismatch');
-      if(!Number.isSafeInteger(Number(row.sequence))||Number(row.sequence)<=previousSequence||
+      if(row.workspaceRevision===null||row.workspaceRevision===undefined||
+         !Number.isSafeInteger(Number(row.workspaceRevision))||
+         !Number.isSafeInteger(Number(row.sequence))||Number(row.sequence)<=previousSequence||
          typeof row.operationId!=='string'||!row.operationId||
          typeof row.requestHash!=='string'||!/^[a-f0-9]{64}$/.test(row.requestHash)||
          !Array.isArray(row.dependsOn)||!allowedStates.has(row.deliveryState)){
@@ -1788,9 +1802,11 @@
         remaining--;if(remaining!==0)return;
         const currentManifest=values.manifest,currentWorkspace=values.workspace;
         const currentRevision=currentWorkspace&&validWorkspaceRow(currentWorkspace,owner)
-          ?(Number.isSafeInteger(Number(currentWorkspace.workspaceRevision))
+          ?(currentWorkspace.workspaceRevision!==null&&currentWorkspace.workspaceRevision!==undefined&&
+              Number.isSafeInteger(Number(currentWorkspace.workspaceRevision))
             ?Number(currentWorkspace.workspaceRevision)
-            :(Number.isSafeInteger(Number(currentWorkspace.revision))?Number(currentWorkspace.revision):null))
+            :(currentWorkspace.revision!==null&&currentWorkspace.revision!==undefined&&
+              Number.isSafeInteger(Number(currentWorkspace.revision))?Number(currentWorkspace.revision):null))
           :null;
         if(!currentManifest||currentManifest.ownerId!==owner||currentManifest.status!=='ready'||
            currentManifest.activeGeneration!==manifest.activeGeneration||
@@ -4166,9 +4182,11 @@
             // aborts this save instead of binding the operation to a stale projection.
             if(currentGeneration!==operation.generation){failed=true;try{tx.abort();}catch(_){}return;}
             const rawWorkspaceRevision=workspaceRow&&validWorkspaceRow(workspaceRow,operation.ownerId)
-              ?(Number.isSafeInteger(Number(workspaceRow.workspaceRevision))
+              ?(workspaceRow.workspaceRevision!==null&&workspaceRow.workspaceRevision!==undefined&&
+                  Number.isSafeInteger(Number(workspaceRow.workspaceRevision))
                 ?Number(workspaceRow.workspaceRevision)
-                :(Number.isSafeInteger(Number(workspaceRow.revision))?Number(workspaceRow.revision):null))
+                :(workspaceRow.revision!==null&&workspaceRow.revision!==undefined&&
+                  Number.isSafeInteger(Number(workspaceRow.revision))?Number(workspaceRow.revision):null))
               :null;
             const workspaceRevision=Number.isSafeInteger(rawWorkspaceRevision)?rawWorkspaceRevision:null;
             const request=outbox.getAll(range,MAX_PENDING_WORKSPACE_OPERATIONS+1);
