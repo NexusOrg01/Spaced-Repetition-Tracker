@@ -8,6 +8,8 @@ import vm from 'node:vm';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const source = readFileSync(resolve(root, 'nexus-storage.js'), 'utf8');
+const backupUtilsSource = readFileSync(resolve(root, 'backup-restore-utils.js'), 'utf8');
+const queueSource = readFileSync(resolve(root, 'offline-sync-queue.js'), 'utf8');
 
 class MemoryStorage {
   constructor(entries = []) { this.values = new Map(entries.map(([key, value]) => [String(key), String(value)])); }
@@ -207,7 +209,7 @@ function makeWindow(nativeStorage, indexedDB) {
 
 let syncTestCallSequence=0;
 function loadApi(win) {
-  const context = { window: win, module: { exports: {} }, console, queueMicrotask };
+  const context = { window: win, module: { exports: {} }, console, queueMicrotask, crypto:webcrypto, TextEncoder };
   vm.runInNewContext(source, context, { filename: 'nexus-storage.js' });
   const api=context.module.exports;
   if(typeof api.syncWorkspaceEntities==='function'){
@@ -231,6 +233,18 @@ function loadApi(win) {
     };
   }
   return { api, context };
+}
+
+function loadQueueStack(context){
+  context.module={exports:{}};
+  vm.runInNewContext(backupUtilsSource,context,{filename:'backup-restore-utils.js'});
+  const backupApi=context.module.exports;
+  if(!context.window.NexusBackupRestoreUtils)context.window.NexusBackupRestoreUtils=backupApi;
+  context.module={exports:{}};
+  vm.runInNewContext(queueSource,context,{filename:'offline-sync-queue.js'});
+  const queueApi=context.module.exports;
+  if(!context.window.NexusOfflineSyncQueue)context.window.NexusOfflineSyncQueue=queueApi;
+  return context.window.NexusOfflineSyncQueue;
 }
 
 const wait = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -2571,6 +2585,7 @@ assert.equal((await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,1000
     kind:'workspace-operation',recordVersion:1,protocolVersion:1,
     ownerId:owner,operationId:'dla09-envelope-operation',
     operationType:'workspace-change',payloadVersion:1,
+    generation:cursor.generation,workspaceRevision:cursor.workspaceRevision,
     baseRevision:1,targetRevision:null,sequence:1,dependsOn:[],
     supersededOperationIds:[],supersededOperationCount:0,
     requestHash:'a'.repeat(64),payload:{schema:3},changes:[],
