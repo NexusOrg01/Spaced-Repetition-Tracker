@@ -57,6 +57,7 @@ assert.equal(index.split(bootstrapTag).length - 1, 1, 'load the storage-gated bo
 assert.ok(index.indexOf(storageTag) >= 0 && index.indexOf(bootstrapTag) > index.indexOf(storageTag), 'load the storage adapter before the bootstrap');
 const storageSource = readFileSync(resolve(root, 'nexus-storage.js'), 'utf8');
 const backupUtils = readFileSync(resolve(root, 'backup-restore-utils.js'), 'utf8');
+const offlineQueue = readFileSync(resolve(root, 'offline-sync-queue.js'), 'utf8');
 const bootstrap = readFileSync(resolve(root, 'nexus-app-bootstrap.js'), 'utf8');
 const runtimeStart = bootstrap.indexOf('const RUNTIME_ASSETS = [');
 const runtimeEnd = bootstrap.indexOf('];', runtimeStart);
@@ -83,6 +84,40 @@ assert.ok(appCore.includes('window.NexusGetTrackerEntityRootForCommit=') &&
   durableTrackerSave.includes('window.NexusTrackDurableSave(storage.flush())') &&
   durableTrackerSave.includes('durableFlush.catch(error=>{'),
   'tracker save status and metadata roots must use the shared durable-commit gate');
+const topicSave=section(appCore,'function saveTopic(e){','function deleteTopic(id){');
+const reviewSave=section(appCore,'function saveReview(rating=selectedReviewRating){','function selectReviewRating(rating){');
+const undoSave=section(appCore,'function undo(){','function subjectFor(topic){');
+const appBackupImport=section(appCore,'async function importBackup(file){','function clearHistory(){');
+const bulkSubjectDelete=section(appCore,'function deleteSubject(id){','function deleteStream(id){');
+const historyAndReset=section(appCore,'function clearHistory(){','function applyTheme(){');
+assert.ok(topicSave.includes("save({entityChanges:[trackerEntityPutChange('topics'") &&
+  topicSave.includes("notify('Topic saved.'"),
+  'ordinary topic edits must route through the shared durable workspace save before a success toast is shown');
+assert.ok(reviewSave.includes("trackerEntityPutChange('topics',t,'keep')") &&
+  reviewSave.includes("trackerEntityPutChange('history',reviewEntry,'prepend')") &&
+  reviewSave.includes('save({entityChanges:['),
+  'a review must atomically save its topic schedule and matching history row as one workspace operation');
+assert.ok(undoSave.includes('const persisted=save({replaceEntities:true});'),
+  'undo must persist the restored workspace through the same durable replacement transaction');
+assert.ok(appBackupImport.includes('save({replaceEntities:true})') &&
+  appBackupImport.includes("notify('Backup restored.',true)"),
+  'JSON backup import must use the durable replacement path and its gated success notification');
+assert.ok(bulkSubjectDelete.includes('save({entityChanges:') &&
+  bulkSubjectDelete.includes('trackerEntityDeleteChange('),
+  'subject cascade deletion must persist its supported bulk entity changes through the durable workspace path');
+assert.ok(historyAndReset.includes('save({replaceEntities:true})') &&
+  historyAndReset.includes("notify('History cleared.") &&
+  historyAndReset.includes("notify('Tracker reset.'"),
+  'history clear and full reset must use the durable replacement save path');
+assert.ok(offlineQueue.includes('return u.commitLocalStorageAtomically(s,stored,options)') &&
+  offlineQueue.includes('durablePromise=Promise.resolve(write(s,out,{workspaceOperations:') &&
+  offlineQueue.includes('return {queued:true,ownerUserId:owner,operation,durablePromise};'),
+  'the actual offline queue API must expose the exact durable IndexedDB commit promise');
+assert.ok(storageSource.includes('generation:operation.generation') &&
+  storageSource.includes('bindWorkspacePendingOperations') &&
+  storageSource.includes('workspace_outbox_cursor_mismatch') &&
+  storageSource.includes('workspace_outbox_generation_mismatch'),
+  'workspace-operation envelopes must be generation-bound and fail closed on owner cursor or generation mismatch');
 const durableNotify=section(appCore,'function notify(text,undoable=false,options={}){','function clearUndoPresentation()');
 assert.ok(durableNotify.includes('window.NexusPendingDurableSaveNotification') &&
   durableNotify.includes('reportsSaveSuccess&&pending') &&
