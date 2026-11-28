@@ -1421,6 +1421,7 @@
   async function fingerprintWorkspaceOperation(operation){
     const payload={ownerId:operation.ownerId,operationId:operation.operationId,
       operationType:operation.operationType,payloadVersion:operation.payloadVersion,
+      generation:typeof operation.generation==='string'&&operation.generation?operation.generation:null,
       baseRevision:operation.baseRevision,sequence:operation.sequence,
       dependsOn:Array.isArray(operation.dependsOn)?operation.dependsOn:[],
       payload:operation.payload,changes:operation.changes||null,
@@ -1664,18 +1665,161 @@
     if(!owner||!enabled||!database||entityRemovalOwners.has(owner))return {ok:false,reason:'workspace_outbox_owner_unavailable'};
     const range=entityPrefixRange(workspaceOperationOutboxPrefix(owner));
     if(!range)return {ok:false,reason:'workspace_outbox_key_range_unavailable'};
-    const rows=await transaction(['outbox'],'readonly',(tx,set)=>{
-      const request=tx.objectStore('outbox').getAll(range,size+1);
-      request.onsuccess=()=>set(request.result||[]);
+    const snapshot=await transaction(['migrationMeta',WORKSPACES,'outbox'],'readonly',(tx,set)=>{
+      const meta=tx.objectStore('migrationMeta'),workspaces=tx.objectStore(WORKSPACES),outbox=tx.objectStore('outbox');
+      const manifestRequest=meta.get(entityManifestKey(owner));
+      const cursorRequest=meta.get(entityDeltaCursorKey(owner));
+      const workspaceRequest=workspaces.get(workspaceKey(owner));
+      const rowsRequest=outbox.getAll(range,MAX_PENDING_WORKSPACE_OPERATIONS+1);
+      const values={manifest:null,cursor:null,workspace:null,rows:null};let remaining=4;
+      const finish=()=>{remaining--;if(remaining===0)set(values);};
+      manifestRequest.onsuccess=()=>{values.manifest=manifestRequest.result||null;finish();};
+      cursorRequest.onsuccess=()=>{values.cursor=cursorRequest.result||null;finish();};
+      workspaceRequest.onsuccess=()=>{values.workspace=workspaceRequest.result||null;finish();};
+      rowsRequest.onsuccess=()=>{values.rows=rowsRequest.result||[];finish();};
+      for(const request of [manifestRequest,cursorRequest,workspaceRequest,rowsRequest]){
+        request.onerror=()=>{try{tx.abort();}catch(_){}};
+      }
     });
     if(!enabled||committedOwnerId!==owner||entityRemovalOwners.has(owner))return {ok:false,reason:'workspace_outbox_owner_changed'};
-    const operations=rows.filter(row=>row&&row.kind==='workspace-operation'&&row.ownerId===owner&&
-      typeof row.operationId==='string'&&row.operationId&&row.recordVersion===1&&
-      typeof row.requestHash==='string'&&/^[a-f0-9]{64}$/.test(row.requestHash))
-      .sort((a,b)=>Number(a.sequence)-Number(b.sequence)).slice(0,size);
-    return {ok:true,ownerId:owner,operations,hasMore:rows.length>size};
+    const rows=(snapshot.rows||[]).filter(row=>row&&row.kind==='workspace-operation'&&row.ownerId===owner);
+    const unresolved=rows.filter(row=>row.deliveryState!=='acknowledged');
+    if(!unresolved.length)return {ok:true,ownerId:owner,operations:[],hasMore:false};
+    const failRead=(reason)=>({ok:false,ownerId:owner,reason,operations:unresolved});
+    if(rows.length>MAX_PENDING_WORKSPACE_OPERATIONS)return failRead('workspace_outbox_limit_exceeded');
+    const manifest=snapshot.manifest,workspace=snapshot.workspace,cursor=snapshot.cursor;
+    if(!manifest||manifest.ownerId!==owner||manifest.status!=='ready'||
+       typeof manifest.activeGeneration!=='string'||!manifest.activeGeneration){
+      return failRead('workspace_outbox_generation_unavailable');
+    }
+    if(!validWorkspaceRow(workspace,owner))return failRead('workspace_outbox_workspace_unavailable');
+    const workspaceRevision=Number.isSafeInteger(Number(workspace.workspaceRevision))
+      ?Number(workspace.workspaceRevision)
+      :(Number.isSafeInteger(Number(workspace.revision))?Number(workspace.revision):null);
+    const projectionRevision=Number(manifest.sourceWorkspaceRevision);
+    if(!Number.isSafeInteger(workspaceRevision)||!Number.isSafeInteger(projectionRevision)||
+       projectionRevision>workspaceRevision||
+       unresolved.some(row=>!Number.isSafeInteger(Number(row.workspaceRevision))||
+         Number(row.workspaceRevision)>projectionRevision)){
+      return failRead('workspace_outbox_projection_stale');
+    }
+    if(cursor){
+      const publishRevision=Number(cursor.publishRevision),remoteHeadRevision=Number(cursor.remoteHeadRevision),
+        acknowledgedSequence=Number(cursor.acknowledgedSequence);
+      if(cursor.ownerId!==owner||cursor.generation!==manifest.activeGeneration||
+         !Number.isSafeInteger(publishRevision)||publishRevision<0||
+         !Number.isSafeInteger(remoteHeadRevision)||remoteHeadRevision<publishRevision||
+         !Number.isSafeInteger(acknowledgedSequence)||acknowledgedSequence<0||
+         typeof cursor.requiresPull!=='boolean'||
+         cursor.requiresPull!==(remoteHeadRevision>publishRevision)){
+        return failRead('workspace_outbox_cursor_mismatch');
+      }
+      if(cursor.requiresPull)return failRead('workspace_outbox_cursor_requires_pull');
+    }
+    const allowedStates=new Set(['pending','in_flight','awaiting_receipt','conflict','recovery_required','acknowledged']);
+    const operations=unresolved.slice().sort((a,b)=>Number(a.sequence)-Number(b.sequence));
+    let previousSequence=0;
+    for(const row of operations){
+      if(row.recordVersion!==1||row.protocolVersion!==1)return failRead('workspace_outbox_unsupported_version');
+      if(row.generation!==manifest.activeGeneration)return failRead('workspace_outbox_generation_mismatch');
+      if(!Number.isSafeInteger(Number(row.sequence))||Number(row.sequence)<=previousSequence||
+         typeof row.operationId!=='string'||!row.operationId||
+         typeof row.requestHash!=='string'||!/^[a-f0-9]{64}$/.test(row.requestHash)||
+         !Array.isArray(row.dependsOn)||!allowedStates.has(row.deliveryState)){
+        return failRead('workspace_outbox_invalid_record');
+      }
+      previousSequence=Number(row.sequence);
+      if(row.deliveryState==='recovery_required'||row.deliveryState==='conflict'){
+        return failRead('workspace_outbox_recovery_required');
+      }
+    }
+    return {ok:true,ownerId:owner,generation:manifest.activeGeneration,workspaceRevision,
+      cursor:cursor||null,operations:operations.slice(0,size),hasMore:operations.length>size};
   }
 
+  async function bindWorkspacePendingOperations(ownerId){
+    const owner=entityOwnerKey(ownerId);
+    if(!enabled||!database||committedOwnerId!==owner||entityRemovalOwners.has(owner)){
+      return {ok:false,reason:'workspace_outbox_owner_unavailable'};
+    }
+    const manifest=await readEntityManifest(owner),workspaceRevision=await readWorkspaceRevision(owner);
+    if(!manifest||manifest.ownerId!==owner||manifest.status!=='ready'||
+       typeof manifest.activeGeneration!=='string'||!manifest.activeGeneration||
+       !Number.isSafeInteger(workspaceRevision)||
+       Number(manifest.sourceWorkspaceRevision)!==workspaceRevision){
+      return {ok:false,reason:'workspace_outbox_projection_not_current',boundCount:0};
+    }
+    const range=entityPrefixRange(workspaceOperationOutboxPrefix(owner));
+    if(!range)return {ok:false,reason:'workspace_outbox_key_range_unavailable',boundCount:0};
+    const rows=await transaction(['outbox'],'readonly',(tx,set)=>{
+      const request=tx.objectStore('outbox').getAll(range,MAX_PENDING_WORKSPACE_OPERATIONS+1);
+      request.onsuccess=()=>set(request.result||[]);
+      request.onerror=()=>{try{tx.abort();}catch(_){}};
+    });
+    if(rows.length>MAX_PENDING_WORKSPACE_OPERATIONS){
+      return {ok:false,reason:'workspace_outbox_limit_exceeded',boundCount:0};
+    }
+    const candidates=rows.filter(row=>row&&row.kind==='workspace-operation'&&row.ownerId===owner&&
+      row.recordVersion===1&&row.protocolVersion===1&&row.generation===null&&
+      row.deliveryState==='recovery_required'&&Number(row.attemptCount)===0&&
+      row.targetRevision===null&&row.acknowledgement===null);
+    if(!candidates.length)return {ok:true,boundCount:0,generation:manifest.activeGeneration};
+    const prepared=[];
+    for(const row of candidates){
+      const operation={ownerId:owner,operationId:row.operationId,generation:manifest.activeGeneration,
+        operationType:row.operationType,payloadVersion:row.payloadVersion,
+        baseRevision:row.baseRevision,sequence:row.sequence,
+        dependsOn:Array.isArray(row.dependsOn)?row.dependsOn:[],payload:row.payload,
+        changes:Array.isArray(row.changes)?row.changes:null,
+        trackerRoot:isRecord(row.trackerRoot)?row.trackerRoot:null,
+        featureRoot:isRecord(row.featureRoot)?row.featureRoot:null,
+        replaceEntities:row.replaceEntities===true};
+      prepared.push({key:row.key,operationId:row.operationId,priorHash:row.requestHash,
+        requestHash:await fingerprintWorkspaceOperation(operation)});
+    }
+    return transaction(['migrationMeta',WORKSPACES,'outbox'],'readwrite',(tx,set)=>{
+      const meta=tx.objectStore('migrationMeta'),workspaces=tx.objectStore(WORKSPACES),
+        outbox=tx.objectStore('outbox');
+      const manifestRequest=meta.get(entityManifestKey(owner)),
+        workspaceRequest=workspaces.get(workspaceKey(owner)),
+        rowsRequest=outbox.getAll(range,MAX_PENDING_WORKSPACE_OPERATIONS+1);
+      const values={manifest:null,workspace:null,rows:null};let remaining=3;
+      const finish=()=>{
+        remaining--;if(remaining!==0)return;
+        const currentManifest=values.manifest,currentWorkspace=values.workspace;
+        const currentRevision=currentWorkspace&&validWorkspaceRow(currentWorkspace,owner)
+          ?(Number.isSafeInteger(Number(currentWorkspace.workspaceRevision))
+            ?Number(currentWorkspace.workspaceRevision)
+            :(Number.isSafeInteger(Number(currentWorkspace.revision))?Number(currentWorkspace.revision):null))
+          :null;
+        if(!currentManifest||currentManifest.ownerId!==owner||currentManifest.status!=='ready'||
+           currentManifest.activeGeneration!==manifest.activeGeneration||
+           Number(currentManifest.sourceWorkspaceRevision)!==workspaceRevision||
+           currentRevision!==workspaceRevision||values.rows.length>MAX_PENDING_WORKSPACE_OPERATIONS){
+          try{tx.abort();}catch(_){}return;
+        }
+        const currentByKey=new Map(values.rows.map(row=>[row&&row.key,row]));
+        for(const item of prepared){
+          const row=currentByKey.get(item.key);
+          if(!row||row.ownerId!==owner||row.operationId!==item.operationId||
+             row.recordVersion!==1||row.protocolVersion!==1||row.generation!==null||
+             row.deliveryState!=='recovery_required'||Number(row.attemptCount)!==0||
+             row.targetRevision!==null||row.acknowledgement!==null||row.requestHash!==item.priorHash){
+            try{tx.abort();}catch(_){}return;
+          }
+          outbox.put({...row,generation:manifest.activeGeneration,requestHash:item.requestHash,
+            deliveryState:'pending',updatedAt:timestamp()});
+        }
+        set({ok:true,boundCount:prepared.length,generation:manifest.activeGeneration});
+      };
+      manifestRequest.onsuccess=()=>{values.manifest=manifestRequest.result||null;finish();};
+      workspaceRequest.onsuccess=()=>{values.workspace=workspaceRequest.result||null;finish();};
+      rowsRequest.onsuccess=()=>{values.rows=rowsRequest.result||[];finish();};
+      for(const request of [manifestRequest,workspaceRequest,rowsRequest]){
+        request.onerror=()=>{try{tx.abort();}catch(_){}};
+      }
+    });
+  }
   function entityOutboxUtf8ByteLength(value){
     const text=String(value),length=text.length;
     let bytes=0;
@@ -3134,9 +3278,16 @@
         throw error;
       }
     });
-    entitySyncSerial=task;
-    task.catch(()=>undefined);
-    return task;
+    const completedTask=task.then(async result=>{
+      if(result&&result.ownerId===owner&&result.skipped!==true){
+        try{await bindWorkspacePendingOperations(owner);}
+        catch(error){console.warn('Nexus workspace operation generation binding was deferred.',error);}
+      }
+      return result;
+    });
+    entitySyncSerial=completedTask;
+    completedTask.catch(()=>undefined);
+    return completedTask;
   }
 
   async function beginWorkspaceEntityRecovery(ownerId,input){
@@ -3972,7 +4123,11 @@
           throw new Error('A workspace outbox operation is missing its owner, stable ID, sequence, or complete snapshot.');
         if(seenOwners.has(item.ownerUserId))throw new Error('A local workspace transaction contains duplicate owner outbox operations.');
         seenOwners.add(item.ownerUserId);
-        const operation={ownerId:item.ownerUserId,operationId:item.operationId,
+        const manifest=await readEntityManifest(item.ownerUserId);
+        const generation=manifest&&manifest.ownerId===item.ownerUserId&&manifest.status==='ready'&&
+          typeof manifest.activeGeneration==='string'&&manifest.activeGeneration
+          ?manifest.activeGeneration:null;
+        const operation={ownerId:item.ownerUserId,operationId:item.operationId,generation,
           operationType:String(item.operationType||'snapshot'),payloadVersion:Number(item.schemaVersion)||1,
           baseRevision:typeof item.baseServerVersion==='string'?item.baseServerVersion:null,
           sequence:Number(item.localSequence),payload:item.payload,
@@ -3985,11 +4140,12 @@
         preparedWorkspaceOperations.push(operation);
       }
     }
-    return transaction([RECORDS, META, WORKSPACES, 'outbox'], 'readwrite', (tx, set) => {
+    return transaction([RECORDS, META, WORKSPACES, 'outbox', 'migrationMeta'], 'readwrite', (tx, set) => {
       const records = tx.objectStore(RECORDS);
       const meta = tx.objectStore(META);
       const workspaces = tx.objectStore(WORKSPACES);
       const outbox = tx.objectStore('outbox');
+      const migrationMeta = tx.objectStore('migrationMeta');
       const persistWorkspaceOperations = onComplete => {
         if(!preparedWorkspaceOperations.length){onComplete();return;}
         let remaining=preparedWorkspaceOperations.length,failed=false;
@@ -3997,46 +4153,85 @@
         for(const operation of preparedWorkspaceOperations){
           const range=entityPrefixRange(workspaceOperationOutboxPrefix(operation.ownerId));
           if(!range){failed=true;try{tx.abort();}catch(_){}return;}
-          const request=outbox.getAll(range,MAX_PENDING_WORKSPACE_OPERATIONS+1);
-          request.onsuccess=()=>{
-            if(failed)return;
-            const rows=(request.result||[]).filter(row=>row&&row.kind==='workspace-operation'&&row.ownerId===operation.ownerId);
-            for(const row of rows)if(row.deliveryState==='acknowledged')outbox.delete(row.key);
-            const unresolved=rows.filter(row=>row.deliveryState!=='acknowledged');
-            if(unresolved.length>MAX_PENDING_WORKSPACE_OPERATIONS){failed=true;try{tx.abort();}catch(_){}return;}
-            const key=workspaceOperationOutboxKey(operation.ownerId,operation.operationId);
-            const same=rows.find(row=>row.operationId===operation.operationId);
-            if(same){
-              if(same.requestHash!==operation.requestHash){failed=true;try{tx.abort();}catch(_){}return;}
-              complete();return;
-            }
-            const dependencies=unresolved.filter(row=>row.deliveryState==='in_flight'||
-              row.deliveryState==='awaiting_receipt'||Number(row.attemptCount)>0);
-            if(dependencies.length+1>MAX_PENDING_WORKSPACE_OPERATIONS){failed=true;try{tx.abort();}catch(_){}return;}
-            const superseded=unresolved.filter(row=>!dependencies.includes(row));
-            for(const row of superseded)outbox.delete(row.key);
-            const supersededIds=[];
-            let supersededCount=0;
-            for(const row of superseded){
-              supersededIds.push(row.operationId);
-              for(const priorId of Array.isArray(row.supersededOperationIds)?row.supersededOperationIds:[])supersededIds.push(priorId);
-              supersededCount+=1+Math.max(0,Number(row.supersededOperationCount)||0);
-            }
-            const envelope={key,kind:'workspace-operation',recordVersion:1,protocolVersion:1,
-              ownerId:operation.ownerId,operationId:operation.operationId,
-              operationType:operation.operationType,payloadVersion:operation.payloadVersion,
-              baseRevision:operation.baseRevision,targetRevision:null,sequence:operation.sequence,
-              dependsOn:dependencies.map(row=>row.operationId),
-              supersededOperationIds:Array.from(new Set(supersededIds)).slice(-64),
-              supersededOperationCount:supersededCount,
-              requestHash:operation.requestHash,payload:operation.payload,changes:operation.changes,
-              trackerRoot:operation.trackerRoot,featureRoot:operation.featureRoot,
-              replaceEntities:operation.replaceEntities,createdAt:operation.createdAt,
-              updatedAt:operation.updatedAt,attemptCount:0,lastAttemptAt:null,nextAttemptAt:null,
-              lastErrorCode:null,deliveryState:'pending',acknowledgement:null};
-            outbox.put(envelope);complete();
+          const manifestRequest=migrationMeta.get(entityManifestKey(operation.ownerId));
+          const workspaceRequest=workspaces.get(workspaceKey(operation.ownerId));
+          let manifestReady=false,workspaceReady=false,manifestRow=null,workspaceRow=null;
+          const persistWhenReady=()=>{
+            if(failed||!manifestReady||!workspaceReady)return;
+            const currentGeneration=manifestRow&&manifestRow.ownerId===operation.ownerId&&
+              manifestRow.status==='ready'&&typeof manifestRow.activeGeneration==='string'&&
+              manifestRow.activeGeneration?manifestRow.activeGeneration:null;
+            // The generation is captured before hashing, then rechecked inside the
+            // snapshot/outbox transaction. A concurrent recovery or generation swap
+            // aborts this save instead of binding the operation to a stale projection.
+            if(currentGeneration!==operation.generation){failed=true;try{tx.abort();}catch(_){}return;}
+            const rawWorkspaceRevision=workspaceRow&&validWorkspaceRow(workspaceRow,operation.ownerId)
+              ?(Number.isSafeInteger(Number(workspaceRow.workspaceRevision))
+                ?Number(workspaceRow.workspaceRevision)
+                :(Number.isSafeInteger(Number(workspaceRow.revision))?Number(workspaceRow.revision):null))
+              :null;
+            const workspaceRevision=Number.isSafeInteger(rawWorkspaceRevision)?rawWorkspaceRevision:null;
+            const request=outbox.getAll(range,MAX_PENDING_WORKSPACE_OPERATIONS+1);
+            request.onsuccess=()=>{
+              if(failed)return;
+              const rows=(request.result||[]).filter(row=>row&&row.kind==='workspace-operation'&&row.ownerId===operation.ownerId);
+              for(const row of rows)if(row.deliveryState==='acknowledged')outbox.delete(row.key);
+              const unresolved=rows.filter(row=>row.deliveryState!=='acknowledged');
+              if(unresolved.length>MAX_PENDING_WORKSPACE_OPERATIONS){failed=true;try{tx.abort();}catch(_){}return;}
+              const key=workspaceOperationOutboxKey(operation.ownerId,operation.operationId);
+              const same=rows.find(row=>row.operationId===operation.operationId);
+              if(same){
+                if(same.requestHash!==operation.requestHash){failed=true;try{tx.abort();}catch(_){}return;}
+                complete();return;
+              }
+              // Preserve every operation that has been attempted or has a non-pending
+              // terminal/recovery state, plus the full dependency closure of those rows.
+              // Only never-attempted pending snapshots are eligible for supersession.
+              const byId=new Map(unresolved.filter(row=>typeof row.operationId==='string').map(row=>[row.operationId,row]));
+              const protectedIds=new Set();
+              const stack=unresolved.filter(row=>row.deliveryState!=='pending'||Number(row.attemptCount)>0);
+              while(stack.length){
+                const row=stack.pop();
+                if(!row||typeof row.operationId!=='string'||protectedIds.has(row.operationId))continue;
+                protectedIds.add(row.operationId);
+                for(const dependencyId of Array.isArray(row.dependsOn)?row.dependsOn:[]){
+                  const dependency=byId.get(dependencyId);
+                  if(dependency&&!protectedIds.has(dependencyId))stack.push(dependency);
+                }
+              }
+              const dependencies=unresolved.filter(row=>protectedIds.has(row.operationId));
+              if(dependencies.length+1>MAX_PENDING_WORKSPACE_OPERATIONS){failed=true;try{tx.abort();}catch(_){}return;}
+              const superseded=unresolved.filter(row=>!protectedIds.has(row.operationId));
+              for(const row of superseded)outbox.delete(row.key);
+              const supersededIds=[];
+              let supersededCount=0;
+              for(const row of superseded){
+                supersededIds.push(row.operationId);
+                for(const priorId of Array.isArray(row.supersededOperationIds)?row.supersededOperationIds:[])supersededIds.push(priorId);
+                supersededCount+=1+Math.max(0,Number(row.supersededOperationCount)||0);
+              }
+              const envelope={key,kind:'workspace-operation',recordVersion:1,protocolVersion:1,
+                ownerId:operation.ownerId,operationId:operation.operationId,
+                operationType:operation.operationType,payloadVersion:operation.payloadVersion,
+                generation:operation.generation,workspaceRevision,
+                baseRevision:operation.baseRevision,targetRevision:null,sequence:operation.sequence,
+                dependsOn:dependencies.map(row=>row.operationId),
+                supersededOperationIds:Array.from(new Set(supersededIds)).slice(-64),
+                supersededOperationCount:supersededCount,
+                requestHash:operation.requestHash,payload:operation.payload,changes:operation.changes,
+                trackerRoot:operation.trackerRoot,featureRoot:operation.featureRoot,
+                replaceEntities:operation.replaceEntities,createdAt:operation.createdAt,
+                updatedAt:operation.updatedAt,attemptCount:0,lastAttemptAt:null,nextAttemptAt:null,
+                lastErrorCode:null,deliveryState:operation.generation&&workspaceRevision!==null?'pending':'recovery_required',
+                acknowledgement:null};
+              outbox.put(envelope);complete();
+            };
+            request.onerror=()=>{failed=true;try{tx.abort();}catch(_){}};
           };
-          request.onerror=()=>{failed=true;try{tx.abort();}catch(_){}};
+          manifestRequest.onsuccess=()=>{manifestRow=manifestRequest.result||null;manifestReady=true;persistWhenReady();};
+          workspaceRequest.onsuccess=()=>{workspaceRow=workspaceRequest.result||null;workspaceReady=true;persistWhenReady();};
+          manifestRequest.onerror=()=>{failed=true;try{tx.abort();}catch(_){}};
+          workspaceRequest.onerror=()=>{failed=true;try{tx.abort();}catch(_){}};
         }
       };
       const request = meta.get('lastCommittedRevision');
@@ -4479,6 +4674,7 @@
     waitForWorkspaceEntitySync,
     readWorkspaceEntityOutbox,
     readWorkspacePendingOperations,
+    bindWorkspacePendingOperations,
     readWorkspaceEntityOutboxGroups,
     acknowledgeWorkspaceEntityOutbox,
     readWorkspaceEntityDeltaCursor,
