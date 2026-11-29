@@ -26,6 +26,94 @@ const putChange=(collection,id)=>({
 });
 
 {
+  const verify=window.NexusEntityDeltaSync.verifyPendingLocalChangesPreserved;
+  const merge=window.NexusWorkspaceSyncMerge;
+  const basePayload={
+    state:{streams:[],subjects:[],topics:[],history:[],exams:[],settings:{}},
+    featureState:{journal:[],papers:[],goals:[],studyLogs:[],selectedTopicIds:[]}
+  };
+  const localDefault={
+    ...basePayload,
+    state:{...basePayload.state,settings:{theme:'system'}}
+  };
+  const remoteNonDefault={
+    ...basePayload,
+    state:{...basePayload.state,settings:{theme:'dark'}}
+  };
+  const defaultMerge=merge.merge(basePayload,localDefault,remoteNonDefault).payload;
+  const defaultProof=verify(basePayload,localDefault,defaultMerge,[],[],remoteNonDefault);
+  assert.equal(defaultMerge.state.settings.theme,'dark',
+    'a client-added preference default must not overwrite a non-default cloud value when the old baseline omitted the field');
+  assert.equal(defaultProof.ok,true,
+    'the preservation proof must not misclassify an application default as a pending user edit');
+
+  const nestedBase={
+    ...basePayload,
+    state:{...basePayload.state,settings:{theme:'dark',intervalCap:120}}
+  };
+  const nestedLocal={
+    ...nestedBase,
+    state:{...nestedBase.state,settings:{theme:'light',intervalCap:120}}
+  };
+  const nestedRemote={
+    ...nestedBase,
+    state:{...nestedBase.state,settings:{theme:'dark',intervalCap:150}}
+  };
+  const nestedMerge=merge.merge(nestedBase,nestedLocal,nestedRemote).payload;
+  const nestedProof=verify(nestedBase,nestedLocal,nestedMerge,[],[],nestedRemote);
+  assert.equal(nestedMerge.state.settings.theme,'light',
+    'a locally edited nested preference must survive a separate remote preference edit');
+  assert.equal(nestedMerge.state.settings.intervalCap,150,
+    'the independent remote preference must also survive');
+  assert.equal(nestedProof.ok,true,
+    'a combined settings object must pass when every local leaf edit is preserved');
+
+  const recordBase={
+    ...basePayload,
+    state:{...basePayload.state,topics:[{
+      id:'nested-record',metadata:{localNote:'base',remoteNote:'base'}
+    }]}
+  };
+  const recordLocal={
+    ...recordBase,
+    state:{...recordBase.state,topics:[{
+      id:'nested-record',metadata:{localNote:'offline edit',remoteNote:'base'}
+    }]}
+  };
+  const recordRemote={
+    ...recordBase,
+    state:{...recordBase.state,topics:[{
+      id:'nested-record',metadata:{localNote:'base',remoteNote:'cloud edit'}
+    }]}
+  };
+  const recordMerge=merge.merge(recordBase,recordLocal,recordRemote).payload;
+  const recordProof=verify(recordBase,recordLocal,recordMerge,[],[],recordRemote);
+  assert.deepEqual(recordMerge.state.topics[0].metadata,
+    {localNote:'offline edit',remoteNote:'cloud edit'});
+  assert.equal(recordProof.ok,true,
+    'nested record objects must pass when non-overlapping local and remote leaves are combined');
+
+  const setBase={
+    ...basePayload,
+    featureState:{...basePayload.featureState,selectedTopicIds:['topic-a']}
+  };
+  const setLocal={
+    ...setBase,
+    featureState:{...setBase.featureState,selectedTopicIds:['topic-a','topic-local']}
+  };
+  const setRemote={
+    ...setBase,
+    featureState:{...setBase.featureState,selectedTopicIds:['topic-a','topic-remote']}
+  };
+  const setMerge=merge.merge(setBase,setLocal,setRemote).payload;
+  const setProof=verify(setBase,setLocal,setMerge,[],[],setRemote);
+  assert.deepEqual(setMerge.featureState.selectedTopicIds.sort(),
+    ['topic-a','topic-local','topic-remote']);
+  assert.equal(setProof.ok,true,
+    'set-style metadata merges must prove local membership changes without requiring the complete merged set to equal the local set');
+}
+
+{
   const baseTopic={id:'topic-cursor-mismatch',name:'Cursor mismatch topic',notes:'n'.repeat(100)};
   const localTopic={...baseTopic,notes:'x'+'n'.repeat(99)};
   const basePayload={
