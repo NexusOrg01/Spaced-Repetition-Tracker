@@ -1574,7 +1574,12 @@
         if(!pendingLocalPreservation.ok){
           return {ok:false,retryable:true,snapshotRequired:true,
             reason:'pending_local_changes_not_preserved',
-            pendingLocalChangeCount:pendingLocalPreservation.changeCount};
+            pendingLocalChangeCount:pendingLocalPreservation.changeCount,
+            pendingSnapshotPresent:!!pendingBefore,
+            pendingOutboxIncluded:!!outboxRecovery,
+            pendingOutboxGroupCount:pendingOutboxGroups.length,
+            pendingOutboxChangeCount:pendingOutboxGroups.reduce((total,group)=>
+              total+(Array.isArray(group&&group.changes)?group.changes.length:0),0)};
         }
         await assertOwner(owner);
         const finalStateResult=await client.rpc('nexus_get_entity_sync_state');
@@ -1722,6 +1727,12 @@
             if(typeof result.reason==='string')details.failureReason=result.reason.slice(0,96);
             if(Number.isSafeInteger(result.pendingLocalChangeCount)&&result.pendingLocalChangeCount>=0)
               details.pendingLocalChangeCount=result.pendingLocalChangeCount;
+            for(const key of ['pendingOutboxGroupCount','pendingOutboxChangeCount']){
+              if(Number.isSafeInteger(result[key])&&result[key]>=0)details[key]=result[key];
+            }
+            for(const key of ['pendingSnapshotPresent','pendingOutboxIncluded']){
+              if(typeof result[key]==='boolean')details[key]=result[key];
+            }
             if(result.retryable===true||result.retryable===false)details.retryable=result.retryable;
             if(result.snapshotRequired===true||result.snapshotRequired===false)
               details.snapshotRequired=result.snapshotRequired;
