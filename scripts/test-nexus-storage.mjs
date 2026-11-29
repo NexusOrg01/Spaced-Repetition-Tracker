@@ -2891,9 +2891,9 @@ assert.equal((await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,1000
   const controller=new AbortController();
   let rowBatchCommitted=false;
   // Abort from the fake IndexedDB commit hook, after the first 8,000-row batch
-  // is durably committed but before migrateWorkspaceEntities advances to the
-  // next batch. This reproduces cancellation while failureStage is still
-  // write-row-batch, without relying on wall-clock timers or scheduler timing.
+  // is durably committed but before migrateWorkspaceEntities resumes after
+  // writeBatch(). The diagnostic stage must therefore already have advanced
+  // beyond the completed row write, without relying on wall-clock scheduler timing.
   idb.onWriteTransactionComplete=stores=>{
     if(!rowBatchCommitted&&stores.includes('workspaces')){
       rowBatchCommitted=true;
@@ -2907,7 +2907,7 @@ assert.equal((await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,1000
   }),error=>{
     assert.equal(error.name,'AbortError');
     assert.equal(error.code,'NEXUS_SYNC_CANCELLED');
-    assert.equal(error.nexusEntityProjectionFailureStage,'write-row-batch');
+    assert.equal(error.nexusEntityProjectionFailureStage,'generate-rows');
     return true;
   },'the recovery stage must stop immediately after the first committed row batch');
   idb.onWriteTransactionComplete=null;
