@@ -334,7 +334,7 @@ function installSyncDiagnosticsButton(){
 
 function isUnsafeCloudOrigin(){const host=location.hostname.toLowerCase(),url=String(config().url||'').trim();let cloudHost='';try{cloudHost=new URL(url).hostname.toLowerCase();}catch(_){}return cloudHost===new URL(LIVE_SUPABASE_URL).hostname&&host!=='spaced-repetition-tracker-delta.vercel.app'&&host!=='kkmalithmalshan2000-png.github.io';}
 function previewCloudBlockedMessage(){status('Preview · cloud sync disabled');say('Cloud sync is disabled on this preview/local copy to protect real cloud data. Nexus still works offline. To test cloud sync, configure a separate Supabase test project on this device.');}
-let client=null,session=null,syncing=false,syncingEpoch=null,ready=false,deletingAccount=false,deletionServiceCheckedUser=null,deletionServiceAvailable=false,timer=null,retryTimer=null,retryAttempt=0,lastRemoteStamp=null,lastRemoteStorageMode='legacy',supabaseLoadPromise=null,pendingSync=false,lastUserId=null,initializing=false,initializingUserId=null,queuedSession=null,hasQueuedSession=false,sessionEpoch=0,sessionOwnerId=null,sessionAbortController=typeof AbortController==='function'?new AbortController():null,activeInitializationScope=null,activeUploadScope=null,activeUploadPromises=new Map(),connectAttemptId=0,authSessionVerificationPending=false,authSessionVerificationAttempt=0,authSessionVerificationTimer=null;
+let client=null,session=null,syncing=false,syncingEpoch=null,ready=false,cloudVerificationStarted=false,deletingAccount=false,deletionServiceCheckedUser=null,deletionServiceAvailable=false,timer=null,retryTimer=null,retryAttempt=0,lastRemoteStamp=null,lastRemoteStorageMode='legacy',supabaseLoadPromise=null,pendingSync=false,lastUserId=null,initializing=false,initializingUserId=null,queuedSession=null,hasQueuedSession=false,sessionEpoch=0,sessionOwnerId=null,sessionAbortController=typeof AbortController==='function'?new AbortController():null,activeInitializationScope=null,activeUploadScope=null,activeUploadPromises=new Map(),connectAttemptId=0,authSessionVerificationPending=false,authSessionVerificationAttempt=0,authSessionVerificationTimer=null;
 function normalizeSyncUiText(value){
  return String(value==null?'':value)
   .replace(/\\n/g,'\n')
@@ -355,7 +355,7 @@ function setWorkspacePhase(phase){
 }
 function setCloudStatus(value){
  const requestedText=normalizeSyncUiText(value);
- const text=requestedText==='Synced'&&(!ready||authSessionVerificationPending)?'Sync pending':requestedText;
+ const text=requestedText==='Synced'&&(!ready||authSessionVerificationPending||!cloudVerificationStarted)?'Sync pending':requestedText;
  const node=el('cloudStatus');
  if(node){
   node.textContent=text;
@@ -365,7 +365,7 @@ function setCloudStatus(value){
  }
  if(authSessionVerificationPending)setWorkspacePhase('auth');
  else if(text==='Synced')setWorkspacePhase('synced');
- else if(ready)setWorkspacePhase('cloud-verification');
+ else if(ready)setWorkspacePhase(cloudVerificationStarted?'cloud-verification':'local-ready');
  else if(session&&session.user&&session.user.id)setWorkspacePhase('local-owner');
  return text;
 }
@@ -1389,7 +1389,7 @@ async function initializeSession(s){
  if(requestedUserId!==lastUserId){hostedDeltaPollingEnabled=false;clearDeltaRemotePoll();}
  try{
   const newSession=requestedSession,newUserId=requestedUserId;
-  ready=false;offlineReconnectRequired=false;lastRemoteStamp=null;clearTimeout(timer);setControls();
+  ready=false;cloudVerificationStarted=false;offlineReconnectRequired=false;lastRemoteStamp=null;clearTimeout(timer);setControls();
   if(!newSession){status(client?'Not signed in · offline ready':'Offline ready');say('You can continue studying offline. Your local data remains on this device when you sign out.');return;}
   status('Loading account…');await assertActiveUser(newUserId,requestedEpoch);let owner=localStorage.getItem(OWNER_KEY)||'';let previousAccountHasChanges=null,previousAccountCheckpointed=false,cachedWorkspaceRevealed=false;
 if(typeof navigator!=='undefined'&&navigator.onLine===false){
@@ -1550,7 +1550,7 @@ if(owner===newUserId&&cachedWorkspaceRevealed&&window.NexusOfflineSyncQueue&&
   });
  }
 }
-const remote=await initScope.race(fetchRemote(newUserId,null,initScope.signal,reusableLocalBaseline),'initial workspace verification');syncDiag('initialize-after-cloud-read',remote&&remote.payload,{remoteHasPayload:!!(remote&&remote.payload),localBaselineReused:!!(remote&&remote.localBaselineReused)});await assertActiveUser(newUserId,requestedEpoch);status(cachedWorkspaceRevealed?'Sync pending':'Checking local and cloud data…');
+cloudVerificationStarted=true;status(cachedWorkspaceRevealed?'Sync pending':'Checking local and cloud data…');const remote=await initScope.race(fetchRemote(newUserId,null,initScope.signal,reusableLocalBaseline),'initial workspace verification');syncDiag('initialize-after-cloud-read',remote&&remote.payload,{remoteHasPayload:!!(remote&&remote.payload),localBaselineReused:!!(remote&&remote.localBaselineReused)});await assertActiveUser(newUserId,requestedEpoch);status(cachedWorkspaceRevealed?'Sync pending':'Checking local and cloud data…');
 // Capture the local workspace once, after the asynchronous cloud read. This includes
 // any offline edits made while the request was in flight without retaining a stale
 // deep clone and then cloning/comparing the complete large workspace a second time.
@@ -2606,7 +2606,7 @@ async function performUpload(){
  const uploadUserId=session.user.id,uploadEpoch=sessionEpoch;
  async function assertUploadOwner(){await assertActiveUser(uploadUserId,uploadEpoch);if(localStorage.getItem(OWNER_KEY)!==uploadUserId)throw syncCancelledError('The local workspace owner changed during sync.');}
  if(localStorage.getItem(OWNER_KEY)!==uploadUserId){ready=false;status('Account queue paused');say('The active account does not own this local workspace. No cloud write was attempted. Reconnect to the correct account.');return false;}
- syncing=true;syncingEpoch=uploadEpoch;setUploadInProgressStatus();startSyncVerificationWatchdog(uploadUserId);syncDiag('upload-start',diagnosticWorkspace(),{hasQueue:!!window.NexusOfflineSyncQueue});
+ cloudVerificationStarted=true;syncing=true;syncingEpoch=uploadEpoch;setUploadInProgressStatus();startSyncVerificationWatchdog(uploadUserId);syncDiag('upload-start',diagnosticWorkspace(),{hasQueue:!!window.NexusOfflineSyncQueue});
  const uploadScope=createSyncAbortScope();activeUploadScope=uploadScope;
  let uploaded=false,retryReconcileAfterConflict=false,attemptedPayload=null,attemptedOperationId=null,attemptedBase=null,attemptedPriorStamp=null;
  const queue=window.NexusOfflineSyncQueue;
@@ -3090,7 +3090,7 @@ function rotateSessionContext(nextSession){
  // clear or overwrite a newer account's slot when its finally block runs.
  activeUploadScope=null;syncing=false;syncingEpoch=null;activeUploadPromises.clear();
  connectAttemptId++;connectPromise=null;clearTimeout(timer);clearRetry();clearSyncVerificationWatchdog(true);pendingSync=false;
- hostedDeltaPollingEnabled=false;clearDeltaRemotePoll();ready=false;
+ hostedDeltaPollingEnabled=false;clearDeltaRemotePoll();ready=false;cloudVerificationStarted=false;
  return sessionEpoch;
 }
 function connect(){
