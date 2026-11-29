@@ -1036,7 +1036,7 @@ try {
     const numericFields = [
       'durationMs','pageCount','completedPageCount','rowsRead','chunkCount',
       'payloadUtf8Bytes','maxPageDurationMs','minPageDurationMs','comparisonPassesSaved',
-      'pendingLocalSequence','pendingLocalChangeCount','retryDelayMs','retryAttempt','delayMs','attempt','snapshotRevision','headRevision',
+      'pendingLocalSequence','pendingLocalChangeCount','pendingOutboxGroupCount','pendingOutboxChangeCount','retryDelayMs','retryAttempt','delayMs','attempt','snapshotRevision','headRevision',
       'projectionBatchCount','projectionRowsWritten','projectionWriteDurationMs',
       'projectionPruneDurationMs','projectionPruneRowsScanned','projectionPruneRowsRemoved',
       'projectionOutboxPruneDurationMs','projectionOutboxPruneRowsRemoved',
@@ -1049,7 +1049,7 @@ try {
     const booleanFields = [
       'ok','ready','ownerVerified','timedOut','same','chunkDataIncluded','hasPayload',
       'projectionRebuildAttempted','projectionRebuildOk','projectionRevisionMatches','reused',
-      'remoteReadbackVerified','pendingLocalChangesPreserved','acknowledged','retryScheduled','alreadyScheduled','pendingSnapshotClear',
+      'remoteReadbackVerified','pendingLocalChangesPreserved','acknowledged','retryScheduled','alreadyScheduled','pendingSnapshotClear','pendingSnapshotPresent','pendingOutboxIncluded',
       'retryable','snapshotRequired','candidateDigestMatches','expectedHeadRevisionMatches',
       'snapshotRevisionMatches','baseUpdatedAtMatches','exactAlreadyPublishedSnapshotMatches',
       'remotePayloadMatches','remotePayloadDigestMatches','remoteStateMatches','remoteUpdatedAtMatches',
