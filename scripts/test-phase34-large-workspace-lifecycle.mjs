@@ -1161,9 +1161,35 @@ try {
   ).trim();
   assert.ok(initialWorkspaceRevealMs <= 30000,
     'A first-time cloud restore must reveal the correct owner-bound workspace within 30 seconds.');
+  // This is an eventual-convergence safety bound for CI, not a product sync-time
+  // target. Workspace availability is measured independently above and must not
+  // wait for this background verification to finish.
   await waitForAccountAndStatus(appEmailA, ownerA, 'Synced', 180000);
   const initialRestoreToVerifiedMs = Date.now() - initialRestoreConfirmedAt;
   const initialSignInToVerifiedMs = Date.now() - initialAccountStartedAt;
+  // The UI can transition to Synced immediately before its terminal diagnostic
+  // is persisted. Capture the authenticated initialization start, then wait for
+  // that lifecycle's terminal verification event before snapshotting diagnostics.
+  const initialEventsBeforeVerification = await readAppDiagnostics();
+  const initialAuthenticatedStart = initialEventsBeforeVerification.find(event =>
+    event.stage === 'initialize-start' &&
+    event.hasSession === true &&
+    Date.parse(event.at) >= initialAccountStartedAt
+  ) || null;
+  assert.ok(initialAuthenticatedStart,
+    'The real Nexus app must record the authenticated Account A initialization start.');
+  await page.waitForFunction(({ startedAt }) => {
+    let rows = [];
+    try {
+      const parsed = JSON.parse(localStorage.getItem('nexus.syncdiag.session.v1') || '[]');
+      rows = Array.isArray(parsed) ? parsed : [];
+    } catch (_) {}
+    return rows.some(event =>
+      event.stage === 'initial-sync-verification' &&
+      Number.isSafeInteger(event.durationMs) &&
+      Date.parse(event.at) >= startedAt
+    );
+  }, { startedAt: Date.parse(initialAuthenticatedStart.at) }, { timeout: 30000 });
   const initialEvents = await readAppDiagnostics();
   const coldHeapAfterBytes = await readHeapUsageBytes();
   const initialCloudRead = initialEvents.slice().reverse().find(event =>
@@ -1313,7 +1339,7 @@ try {
     'The real Nexus app must record the terminal outcome and duration of Account A initial verification.');
   if(initialVerification&&initialVerification.durationMs>=60000){
     assert.ok(initialColdDeadline,
-      'A cold restore exceeding 60 seconds must record its explicit delayed/error deadline.');
+      'A cold restore that outlives the pending-state watchdog must record its non-blocking delayed-sync state.');
     assert.equal(initialColdDeadline.delayMs,60000);
     assert.equal(initialColdDeadline.statusAfterWatchdog,'Sync pending',
       'an owner-verified local workspace must remain explicitly pending beyond 60 seconds');
@@ -1337,7 +1363,7 @@ try {
     (initialVerification.timedOut === true &&
       initialVerification.ready === true &&
       !!initialRetryDeltaVerification),
-    'A slow first-time restore may leave loading at its bounded watchdog, but it must subsequently complete a successful authenticated Delta retry before this fixture proceeds.'
+    'A slow first-time restore may remain in a truthful pending state after the watchdog, but it must subsequently complete a successful authenticated Delta retry before this fixture proceeds.'
   );
   let initialWatchdogDelayMs = null;
   let initialWatchdogOutcome = 'not-needed';
