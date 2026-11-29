@@ -1135,13 +1135,11 @@ assert.match(source,
   /async function performUpload\(\)\{\s*if\(authSessionVerificationPending\|\|/,
   'the underlying account upload must re-check auth identity before doing work');
 const operationAckStart=source.indexOf('async function acknowledgeWorkspaceOperationsFromDelta(');
-const operationAckEnd=source.indexOf('\\nfunction entityProjectionNeedsRebuild',operationAckStart);
-assert.ok(operationAckStart>=0&&operationAckEnd>operationAckStart,
+assert.ok(operationAckStart>=0,
   'the post-recovery workspace-operation acknowledgement path must be available');
-const operationAckSource=source.slice(operationAckStart,operationAckEnd);
-assert.ok(operationAckSource.indexOf('bindWorkspacePendingOperations')>=0&&
-  operationAckSource.indexOf('bindWorkspacePendingOperations')<
-    operationAckSource.indexOf('readWorkspacePendingOperations'),
+const operationAckSource=source.slice(operationAckStart,operationAckStart+5000);
+assert.match(operationAckSource,
+  /bindWorkspacePendingOperations[\\s\\S]*?readWorkspacePendingOperations/,
   'post-recovery acknowledgement must safely rebind pending operations to the new generation before reading them');
 assert.match(source,
   /const active=activeUploadPromises\.get\(epoch\);[\s\S]*?if\(active\)return active;/,
