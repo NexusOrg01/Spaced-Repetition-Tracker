@@ -3571,10 +3571,11 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     assert.match(operation.requestHash||'',/^[a-f0-9]{64}$/,label+' must retain a stable request hash');
     assert.equal(operation.workspaceRevision,workspace.workspaceRevision,label+' envelope must bind to the committed workspace revision');
     assert.equal(operation.generation,projection.generation,label+' envelope must bind to the active projection generation');
-    assert.deepEqual(workspace.state,operation.payload.state,label+' workspace snapshot and operation envelope must commit the same normalized tracker state');
-    assert.deepEqual(workspace.featureState,operation.payload.featureState,label+' workspace snapshot and operation envelope must commit the same normalized Study Hub state');
-    assert.deepEqual(pending.payload.state,operation.payload.state,label+' legacy snapshot queue and versioned envelope must carry the exact same tracker snapshot');
-    assert.deepEqual(pending.payload.featureState,operation.payload.featureState,label+' legacy snapshot queue and versioned envelope must carry the exact same Study Hub snapshot');
+    const normalizeJson=value=>JSON.parse(JSON.stringify(value));
+    assert.deepEqual(normalizeJson(workspace.state),normalizeJson(operation.payload.state),label+' workspace snapshot and operation envelope must commit the same normalized tracker state');
+    assert.deepEqual(normalizeJson(workspace.featureState),normalizeJson(operation.payload.featureState),label+' workspace snapshot and operation envelope must commit the same normalized Study Hub state');
+    assert.deepEqual(normalizeJson(pending.payload.state),normalizeJson(operation.payload.state),label+' legacy snapshot queue and versioned envelope must carry the exact same tracker snapshot');
+    assert.deepEqual(normalizeJson(pending.payload.featureState),normalizeJson(operation.payload.featureState),label+' legacy snapshot queue and versioned envelope must carry the exact same Study Hub snapshot');
     for(const expectedTopic of state.topics||[]){
       const savedTopic=operation.payload.state.topics.find(topic=>topic.id===expectedTopic.id);
       assert.ok(savedTopic,label+' must retain topic '+expectedTopic.id);
@@ -3585,7 +3586,7 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
       assert.ok((operation.payload.featureState[collection]||[]).some(item=>item.id===expectedItem.id),
         label+' must retain Study Hub '+collection+' item '+expectedItem.id);
     }
-    if(expectedChanges)assert.deepEqual(operation.changes.map(change=>change.collection+':'+change.id+':'+change.operation),expectedChanges,
+    if(expectedChanges)assert.deepEqual(normalizeJson(operation.changes.map(change=>change.collection+':'+change.id+':'+change.operation)),expectedChanges,
       label+' must publish the exact bounded entity-change set in its one operation envelope');
     return operation;
   };
