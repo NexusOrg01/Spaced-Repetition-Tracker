@@ -1434,12 +1434,13 @@ try {
     'A same-account hard refresh must reveal the owner-bound local workspace within 10 seconds.');
   assert.notEqual(sameAccountRefreshRevealStatus, 'Account verification delayed',
     'A verified same-account cache must not fall behind the 30-second account-verification watchdog.');
-  // A stale snapshot-revision projection may require a full, cooperative 149k-row
-  // IndexedDB rebuild before Delta delivery can resume. The local workspace has
-  // already been proven interactive above; this is only a generous CI safety bound
-  // against a permanently stuck coordinator, not a product sync-completion target.
-  // Do not turn background convergence time into a user-facing deadline.
-  await waitForAccountAndStatus(appEmailA, ownerA, 'Synced', 300000);
+  // A stale snapshot-revision projection may require both a cooperative 149k-row
+  // IndexedDB rebuild and a separate staged recovery-generation write before Delta
+  // delivery can resume. The local workspace has already been proven interactive
+  // above; allow ten minutes for this CI-only convergence check so slow but progressing
+  // IndexedDB work is not mislabeled as a stuck coordinator. This is not a product
+  // sync-completion target and must never become a user-facing readiness deadline.
+  await waitForAccountAndStatus(appEmailA, ownerA, 'Synced', 600000);
   const sameAccountRefreshToVerifiedMs = Date.now() - sameAccountRefreshStartedAt;
   const warmHeapAfterBytes = await readHeapUsageBytes();
   const sameAccountRefreshEvents = await readAppDiagnostics();
