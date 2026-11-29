@@ -1576,6 +1576,26 @@
       toastEl.classList.remove('undoable','undo-only');
     }
     window.notify=function(msg,isPersistent,options={}){
+      const message=String(msg||'');
+      const reportsSaveSuccess=/(saved|recorded|added|deleted|updated|restored|import complete|reset|cleared|logged)/i.test(message)&&
+        !/(failed|could not|unable|not saved|no data|cancelled|canceled)/i.test(message);
+      const pending=window.NexusPendingDurableSaveNotification;
+      if(reportsSaveSuccess&&pending){
+        if(undoState){
+          msg='Saving to this device — '+message;
+        }else{
+          Promise.resolve(pending).then(()=>{
+            if(window.NexusPendingDurableSaveNotification!==pending){
+              window.notify(message,isPersistent,options);return;
+            }
+            window.NexusPendingDurableSaveNotification=null;
+            window.notify(message,isPersistent,options);
+          },()=>{
+            if(window.NexusPendingDurableSaveNotification===pending)window.NexusPendingDurableSaveNotification=null;
+          });
+          return;
+        }
+      }
       clearToastTimers();
       if(undoState){
         const showMessage=options&&options.showMessage===true;
