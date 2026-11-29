@@ -2002,10 +2002,24 @@ async function acknowledgeWorkspaceOperationsFromDelta(ownerId,expectedCursor,pa
  const operationEpoch=sessionEpoch;
  await assertActiveUser(ownerId,operationEpoch);
  if(typeof storage.waitForWorkspaceEntitySync==='function'){
-  const projection=await storage.waitForWorkspaceEntitySync(ownerId);
+  let projection=await storage.waitForWorkspaceEntitySync(ownerId);
   await assertActiveUser(ownerId,operationEpoch);
-  if(!projection||projection.ok!==true)
-   return {ok:false,reason:projection&&projection.reason||'workspace_entity_projection_not_current'};
+  // Applying a verified recovery snapshot can advance the compatibility
+  // workspace revision without changing entity records. In that case the
+  // generation is still valid, but its snapshot-revision fence must be advanced
+  // before pending workspace operations can be acknowledged.
+  if(!projection||projection.ok!==true){
+   if(entityProjectionNeedsRebuild(projection)&&typeof storage.syncWorkspaceEntities==='function'){
+    const reconciled=await storage.syncWorkspaceEntities(ownerId,null,{replace:false,signal:parentSignal});
+    await assertActiveUser(ownerId,operationEpoch);
+    if(!reconciled||reconciled.skipped===true||reconciled.ok===false)
+     return {ok:false,reason:reconciled&&reconciled.reason||'workspace_entity_projection_reconcile_failed'};
+    projection=await storage.waitForWorkspaceEntitySync(ownerId);
+    await assertActiveUser(ownerId,operationEpoch);
+   }
+   if(!projection||projection.ok!==true)
+    return {ok:false,reason:projection&&projection.reason||'workspace_entity_projection_not_current'};
+  }
  }
  // Snapshot recovery can atomically replace the active entity generation while
  // preserving unattempted workspace-operation envelopes. Rebind only those
