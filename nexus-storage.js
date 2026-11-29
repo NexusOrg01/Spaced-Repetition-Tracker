@@ -699,8 +699,11 @@
     const assignDetails=destination=>{
       destination.nexusEntityProjectionFailureStage=stage;
       if(!destination.nexusEntityProjectionFailureReason){
+        const code=source&&typeof source.code==='string'?source.code:'';
+        const cancellationReason=code==='NEXUS_SYNC_CANCELLED'?'cancelled':
+          (code==='NEXUS_CLOUD_TIMEOUT'?'sync-timeout':null);
         destination.nexusEntityProjectionFailureReason=
-          source&&source.nexusEntityProjectionFailureReason||defaults[stage]||'other';
+          source&&source.nexusEntityProjectionFailureReason||cancellationReason||defaults[stage]||'other';
       }
       for(const [key,value] of Object.entries(details)){
         if(value!==undefined)destination[key]=value;
@@ -990,6 +993,9 @@
     const throwIfAborted=()=>{
       if(!signal||!signal.aborted)return;
       const reason=signal.reason;
+      if(reason instanceof Error&&typeof reason.code==='string'&&/^NEXUS_[A-Z0-9_]+$/.test(reason.code)){
+        throw reason;
+      }
       const error=new Error(reason&&typeof reason.message==='string'
         ?reason.message:'The active account changed while rebuilding its entity projection.');
       if(reason)error.cause=reason;
@@ -1118,8 +1124,10 @@
         if(batch.length>=ENTITY_MIGRATION_BATCH_SIZE){
           failureStage='write-row-batch';
           await writeBatch();
-          throwIfAborted();
+          // The IndexedDB transaction has committed. Move the diagnostic stage
+          // before checking cancellation so a post-commit abort is not blamed on IDB.
           failureStage='generate-rows';
+          throwIfAborted();
           if(!(await sourceWorkspaceIsCurrent())){
             const error=new Error('The active workspace changed during entity migration. The previous entity generation remains active.');
             if(hasSourceSnapshotGuard)error.nexusEntityProjectionFailureReason='source-snapshot-changed';
@@ -1132,6 +1140,9 @@
       if(batch.length){
         failureStage='write-row-batch';
         await writeBatch();
+        // The final batch is committed; subsequent cancellation is a verification
+        // interruption, not a failed row-write transaction.
+        failureStage='verify-publication';
         throwIfAborted();
       }
       failureStage='verify-publication';
@@ -1280,10 +1291,20 @@
     }catch(error){
       if(signal&&signal.aborted){
         const reason=signal.reason;
-        const cancelled=new Error(reason&&typeof reason.message==='string'
-          ?reason.message:'The active account changed while rebuilding its entity projection.');
-        cancelled.name='AbortError';cancelled.code='NEXUS_SYNC_CANCELLED';
-        cancelled.cause=reason||error;error=cancelled;
+        const knownNexusReason=reason instanceof Error&&typeof reason.code==='string'&&
+          /^NEXUS_[A-Z0-9_]+$/.test(reason.code);
+        if(knownNexusReason){
+          error=reason;
+        }else{
+          const cancelled=new Error(reason&&typeof reason.message==='string'
+            ?reason.message:'The active account changed while rebuilding its entity projection.');
+          cancelled.name='AbortError';cancelled.code='NEXUS_SYNC_CANCELLED';
+          cancelled.cause=reason||error;error=cancelled;
+        }
+        if(!error.nexusEntityProjectionFailureReason){
+          error.nexusEntityProjectionFailureReason=
+            error.code==='NEXUS_CLOUD_TIMEOUT'?'sync-timeout':'cancelled';
+        }
       }
       if(publicationFailureReason&&error&&typeof error==='object'){
         error.nexusEntityProjectionFailureReason=publicationFailureReason;
@@ -1314,7 +1335,7 @@
         });
       }catch(_){}
       let activeGenerationPreserved=false,pendingGenerationCleared=false;
-      if(failureStage==='write-row-batch'&&previous&&previous.activeGeneration){
+      if(previous&&previous.activeGeneration){
         try{
           const afterFailure=await transaction(['migrationMeta'],'readonly',(tx,set)=>{
             const request=tx.objectStore('migrationMeta').get(manifestKey);
@@ -1327,6 +1348,8 @@
         }catch(_){}
       }
       const failureDetails={
+        nexusEntityProjectionFailureCode:error&&typeof error.code==='string'&&
+          /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code)?error.code:null,
         nexusEntityProjectionFailureStore:error&&error.nexusEntityProjectionFailureStore||null,
         nexusEntityProjectionFailureTransactionMode:error&&error.nexusEntityProjectionFailureTransactionMode||null,
         nexusEntityProjectionFailureTransactionOutcome:error&&error.nexusEntityProjectionFailureTransactionOutcome||null,
