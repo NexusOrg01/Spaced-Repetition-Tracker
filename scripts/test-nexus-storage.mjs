@@ -3598,7 +3598,18 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const staleGenerationRead=await loaded.api.readWorkspacePendingOperations(ownerA);
   assert.equal(staleGenerationRead.ok,false);
   assert.equal(staleGenerationRead.reason,'workspace_outbox_generation_mismatch');
-  outboxRows.set(aEnvelopeKey,{...outboxRows.get(aEnvelopeKey),generation:aEnvelope.generation});
+  const reboundOperations=await loaded.api.bindWorkspacePendingOperations(ownerA);
+  assert.equal(reboundOperations.ok,true,
+    'an unattempted, dependency-safe workspace operation must be re-bound after a verified generation replacement');
+  assert.equal(reboundOperations.boundCount,1,
+    'generation recovery must rebind the one safe pending workspace operation');
+  const reboundRead=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(reboundRead.ok,true,
+    'the rebound workspace operation must become readable against the verified active generation');
+  assert.equal(reboundRead.operations[0].generation,initializedCursor.cursor.generation,
+    'the rebound operation must reference the active generation');
+  retryOutbox.operations[0].generation=reboundRead.operations[0].generation;
+  retryOutbox.operations[0].requestHash=reboundRead.operations[0].requestHash;
   idb.sortedKeys.delete(outboxRows);
 
   // Reload must reconstruct both the legacy queue and the versioned envelope
