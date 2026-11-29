@@ -109,6 +109,11 @@ assert.ok(historyAndReset.includes('save({replaceEntities:true})') &&
   historyAndReset.includes("notify('History cleared.") &&
   historyAndReset.includes("notify('Tracker reset.'"),
   'history clear and full reset must use the durable replacement save path');
+const trackerReset=section(appCore,'window.resetAll=function(){',"document.getElementById('toggleTopicFilters')");
+assert.ok(trackerReset.includes('const resetPersisted=save({replaceEntities:true});') &&
+  !trackerReset.includes('localStorage.removeItem(STORAGE_KEY)') &&
+  trackerReset.includes('resetDurable.then(()=>OLD_KEYS.forEach(key=>localStorage.removeItem(key)))'),
+  'tracker reset must atomically commit the replacement snapshot/outbox before deleting legacy aliases');
 assert.ok(offlineQueue.includes('return u.commitLocalStorageAtomically(s,stored,options)') &&
   offlineQueue.includes('durablePromise=Promise.resolve(write(s,out,{workspaceOperations:') &&
   offlineQueue.includes('return {queued:true,ownerUserId:owner,operation,durablePromise};'),
