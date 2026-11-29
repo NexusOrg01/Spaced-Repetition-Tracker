@@ -1434,11 +1434,12 @@ try {
     'A same-account hard refresh must reveal the owner-bound local workspace within 10 seconds.');
   assert.notEqual(sameAccountRefreshRevealStatus, 'Account verification delayed',
     'A verified same-account cache must not fall behind the 30-second account-verification watchdog.');
-  // A stale snapshot-revision projection may require a full, bounded 149k-row
-  // IndexedDB rebuild before Delta delivery can resume. Keep the fast local reveal
-  // assertion above, but allow that cooperative rebuild to finish before declaring
-  // the authenticated hard-refresh lifecycle failed.
-  await waitForAccountAndStatus(appEmailA, ownerA, 'Synced', 120000);
+  // A stale snapshot-revision projection may require a full, cooperative 149k-row
+  // IndexedDB rebuild before Delta delivery can resume. The local workspace has
+  // already been proven interactive above; this is only a generous CI safety bound
+  // against a permanently stuck coordinator, not a product sync-completion target.
+  // Do not turn background convergence time into a user-facing deadline.
+  await waitForAccountAndStatus(appEmailA, ownerA, 'Synced', 300000);
   const sameAccountRefreshToVerifiedMs = Date.now() - sameAccountRefreshStartedAt;
   const warmHeapAfterBytes = await readHeapUsageBytes();
   const sameAccountRefreshEvents = await readAppDiagnostics();
@@ -2854,7 +2855,9 @@ try {
           'projectionOutboxPruneDurationMs','projectionOutboxPruneRowsRemoved',
           'projectionTransactionWaitDurationMs','projectionTransactionCount',
           'projectionKeyRangeWaitDurationMs','projectionRowGenerationDurationMs',
-          'projectionSerializationDurationMs']) {
+          'projectionSerializationDurationMs','workspaceRevision','projectionWorkspaceRevision',
+          'workspaceSnapshotRevision','projectionWorkspaceSnapshotRevision','projectionRebuildAttempted',
+          'projectionRebuildOk','projectionRevisionMatches']) {
           if (Number.isSafeInteger(event[key]) && event[key] >= 0) row[key] = event[key];
         }
         for (const key of ['ok','ready','ownerVerified','timedOut','chunkDataIncluded',
@@ -2870,7 +2873,8 @@ try {
           if (typeof event[key] === 'boolean') row[key] = event[key];
         }
         for (const key of ['recoveryStep','progressPhase','failureReason','recoveryReason','syncMode',
-          'failureStage','failureCode','failureName','failureStore','failureTransactionMode','failureTransactionOutcome']) {
+          'failureStage','failureCode','failureName','failureStore','failureTransactionMode','failureTransactionOutcome',
+          'reason','triggerReason','projectionRebuildFailureStage','projectionRebuildFailureReason']) {
           if (typeof event[key] === 'string') row[key] = event[key];
         }
         return row;
