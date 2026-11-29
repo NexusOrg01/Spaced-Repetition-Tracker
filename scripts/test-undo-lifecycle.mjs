@@ -111,7 +111,10 @@ assert.equal(durableNodes.get('toastText').textContent,'',
 assert.equal(durableNodes.get('toast').classList.contains('show'),false,
   'the success toast must remain hidden while IndexedDB is still committing');
 resolveDurableNotification({durable:true});
-await Promise.resolve();await Promise.resolve();
+// The notification callback is registered in a VM realm while its deferred
+// promise is created by the host realm. Drain the complete microtask checkpoint
+// before asserting the post-commit UI, rather than counting host microtasks.
+await new Promise(resolve=>setImmediate(resolve));
 assert.equal(durableNodes.get('toastText').textContent,'Backup restored.',
   'the success toast may appear only after the durable save promise resolves');
 assert.equal(durableNodes.get('toast').classList.contains('show'),true);
