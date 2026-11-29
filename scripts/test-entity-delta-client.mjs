@@ -2380,7 +2380,7 @@ const uploadStart=cloudSyncSource.indexOf('async function performUpload(){');
 const uploadDeltaCall=cloudSyncSource.indexOf(
   "deltaResult=await uploadScope.race(runStagingEntityDeltaSync(uploadUserId,uploadScope.signal),'Entity Delta synchronization');",uploadStart
 );
-const legacyQueueStart=cloudSyncSource.indexOf('let pending=null;',uploadDeltaCall);
+const legacyQueueStart=cloudSyncSource.indexOf('let pending=null',uploadDeltaCall);
 assert.ok(uploadStart>=0&&uploadDeltaCall>uploadStart&&legacyQueueStart>uploadDeltaCall,
   'the ordinary upload path must invoke the staging coordinator before legacy snapshot queue processing');
 const uploadGateBlock=cloudSyncSource.slice(uploadDeltaCall,legacyQueueStart);
