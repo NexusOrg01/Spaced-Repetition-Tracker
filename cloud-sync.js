@@ -1950,7 +1950,7 @@ async function acknowledgeWorkspaceOperationsFromSnapshot(ownerId,remoteReadback
   return {ok:false,reason:'workspace_operation_snapshot_readback_mismatch'};
  const hasStorageRevision=latest.storageRevision!==undefined&&latest.storageRevision!==null&&
   Number.isSafeInteger(Number(latest.storageRevision))&&
-  Number(latest.storageRevision)===Number(durableWorkspace.revision);
+  Number(latest.storageRevision)<=Number(durableWorkspace.revision);
  if(!hasStorageRevision&&latest.storageRevision!==undefined&&latest.storageRevision!==null)
   return {ok:false,reason:'workspace_operation_latest_revision_unavailable'};
  await assertActiveUser(ownerId,operationEpoch);
@@ -2025,7 +2025,7 @@ async function acknowledgeWorkspaceOperationsFromDelta(ownerId,expectedCursor,pa
   return {ok:false,reason:'workspace_operation_latest_snapshot_mismatch'};
  const hasStorageRevision=latest.storageRevision!==undefined&&latest.storageRevision!==null&&
   Number.isSafeInteger(Number(latest.storageRevision))&&
-  Number(latest.storageRevision)===Number(durableWorkspace.revision);
+  Number(latest.storageRevision)<=Number(durableWorkspace.revision);
  if(!hasStorageRevision&&latest.storageRevision!==undefined&&latest.storageRevision!==null)
   return {ok:false,reason:'workspace_operation_latest_revision_unavailable'};
  await assertActiveUser(ownerId,operationEpoch);

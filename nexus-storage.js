@@ -1994,7 +1994,7 @@
         }
         const latest=sorted[sorted.length-1];
         const latestStorageRevisionMatches=latest&&latest.storageRevision!==undefined&&latest.storageRevision!==null
-          ?Number(latest.storageRevision)===currentStorageRevision
+          ?Number.isSafeInteger(Number(latest.storageRevision))&&Number(latest.storageRevision)<=currentStorageRevision
           :proof.legacyStorageRevisionVerified===true;
         if(!latest||latest.operationId!==proof.latestOperationId||
            latest.requestHash!==proof.latestRequestHash||
@@ -4544,65 +4544,8 @@
       const workspaces = tx.objectStore(WORKSPACES);
       const outbox = tx.objectStore('outbox');
       const migrationMeta = tx.objectStore('migrationMeta');
-      const persistWorkspaceOperations = (storageRevision,workspaceCommit,onComplete) => {
-        if(!preparedWorkspaceOperations.length){
-          const owner=workspaceCommit&&typeof workspaceCommit.ownerId==='string'
-            ?workspaceCommit.ownerId:'';
-          const range=owner?entityPrefixRange(workspaceOperationOutboxPrefix(owner)):null;
-          if(!range||!Number.isSafeInteger(Number(storageRevision))||
-             !Number.isSafeInteger(Number(workspaceCommit&&workspaceCommit.workspaceRevision))||
-             typeof workspaceCommit.tracker!=='string'||typeof workspaceCommit.featureState!=='string'||
-             !workspaceCommit.generation){
-            onComplete();return;
-          }
-          let currentPayload=null;
-          try{
-            currentPayload={state:JSON.parse(workspaceCommit.tracker),
-              featureState:JSON.parse(workspaceCommit.featureState)};
-          }catch(_){onComplete();return;}
-          const manifestRequest=migrationMeta.get(entityManifestKey(owner));
-          const workspaceRequest=workspaces.get(workspaceKey(owner));
-          let manifestReady=false,workspaceReady=false,manifest=null,workspace=null;
-          const rebindWhenReady=()=>{
-            if(!manifestReady||!workspaceReady)return;
-            const generation=manifest&&manifest.ownerId===owner&&manifest.status==='ready'&&
-              typeof manifest.activeGeneration==='string'&&manifest.activeGeneration
-              ?manifest.activeGeneration:null;
-            if(!generation||!validWorkspaceRow(workspace,owner)||
-               workspace.tracker!==workspaceCommit.tracker||
-               workspace.featureState!==workspaceCommit.featureState||
-               Number(workspace.revision)!==Number(storageRevision)||
-               Number(workspace.workspaceRevision)!==Number(workspaceCommit.workspaceRevision)){
-              onComplete();return;
-            }
-            const request=outbox.getAll(range,MAX_PENDING_WORKSPACE_OPERATIONS+1);
-            request.onsuccess=()=>{
-              const rows=request.result||[];
-              if(rows.length<=MAX_PENDING_WORKSPACE_OPERATIONS){
-                const latest=rows.filter(row=>row&&row.kind==='workspace-operation'&&
-                  row.ownerId===owner&&row.deliveryState!=='acknowledged')
-                  .sort((a,b)=>Number(a.sequence)-Number(b.sequence)).pop();
-                const safeState=latest&&['pending','in_flight','awaiting_receipt'].includes(latest.deliveryState);
-                if(safeState&&latest.generation===generation&&
-                   Number(latest.workspaceRevision)===Number(workspaceCommit.workspaceRevision)&&
-                   sameJsonValue(latest.payload,currentPayload)){
-                  // Owner re-selection and metadata-only commits can rewrite the
-                  // compatibility row without changing the logical pending operation.
-                  // Rebind only its storage fence when the exact owner, active
-                  // generation, entity revision and complete snapshot still match.
-                  outbox.put({...latest,storageRevision:Number(storageRevision),updatedAt:timestamp()});
-                }
-              }
-              onComplete();
-            };
-            request.onerror=()=>{try{tx.abort();}catch(_){}};
-          };
-          manifestRequest.onsuccess=()=>{manifest=manifestRequest.result||null;manifestReady=true;rebindWhenReady();};
-          workspaceRequest.onsuccess=()=>{workspace=workspaceRequest.result||null;workspaceReady=true;rebindWhenReady();};
-          manifestRequest.onerror=()=>{try{tx.abort();}catch(_){}};
-          workspaceRequest.onerror=()=>{try{tx.abort();}catch(_){}};
-          return;
-        }
+      const persistWorkspaceOperations = (storageRevision,onComplete) => {
+        if(!preparedWorkspaceOperations.length){onComplete();return;}
         let remaining=preparedWorkspaceOperations.length,failed=false;
         const complete=()=>{remaining--;if(remaining===0&&!failed)onComplete();};
         for(const operation of preparedWorkspaceOperations){
@@ -4783,9 +4726,7 @@
                 workspaces.put(makeWorkspaceRow(
                   owner, tracker, featureState, nextRevision, nextWorkspaceRevision
                 ));
-                persistWorkspaceOperations(nextRevision,{
-                  ownerId:owner,workspaceRevision:nextWorkspaceRevision,tracker,featureState
-                },()=>set(nextRevision));
+                persistWorkspaceOperations(nextRevision,()=>set(nextRevision));
               };
               const proof=workspaceHydrationRecovery;
               if(!proof||proof.ownerId!==owner||

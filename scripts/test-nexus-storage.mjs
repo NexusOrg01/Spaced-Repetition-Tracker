@@ -3479,8 +3479,9 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const aReturn=await loaded.api.readWorkspacePendingOperations(ownerA);
   assert.equal(aReturn.ok,true);
   const aReturnWorkspace=await loaded.api.getWorkspace(ownerA);
-  assert.equal(aReturn.operations[0].storageRevision,aReturnWorkspace.revision,
-    'owner re-selection must rebind the unchanged pending operation to the newly committed workspace row');
+  assert.ok(Number.isSafeInteger(Number(aReturn.operations[0].storageRevision))&&
+    Number(aReturn.operations[0].storageRevision)<=Number(aReturnWorkspace.revision),
+    'the operation must retain its original commit revision while the current owner row may be rewritten');
   assert.deepEqual(aReturn.operations.map(item=>item.operationId),[retryOutbox.operations[0].operationId],
     'returning to A must recover A’s own durable operation without B data');
   const returnB=await switchOwner(loaded.api,localStorage,ownerB,bState,featuresB);
@@ -3558,8 +3559,9 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.equal(reloadedQueue.getPending(reloaded.context.window.localStorage,ownerA).operationId,
     retryOutbox.operations[0].operationId,'legacy snapshot compatibility must survive reload');
   const beforeOperationAcknowledgement=await reloaded.api.getWorkspace(ownerA);
-  assert.equal(Number(afterReload.operations[0].storageRevision),Number(beforeOperationAcknowledgement.revision),
-    'the reloaded pending operation must be rebound to the exact current committed workspace revision');
+  assert.ok(Number.isSafeInteger(Number(afterReload.operations[0].storageRevision))&&
+    Number(afterReload.operations[0].storageRevision)<=Number(beforeOperationAcknowledgement.revision),
+    'the original operation commit revision must remain valid after a later identical workspace-row commit');
   const refusedAcknowledgement=await reloaded.api.acknowledgeWorkspacePendingOperations(ownerA,{
     mode:'snapshot',workspaceRevision:beforeOperationAcknowledgement.workspaceRevision,
     storageRevision:beforeOperationAcknowledgement.revision,
