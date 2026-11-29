@@ -1180,6 +1180,53 @@ assert.match(source,
   /if\(!gateOpen\)return \{skipped:true,reason:'staging_delta_gate_closed'\};[\s\S]*?storage\.waitForWorkspaceEntitySync\(ownerId\)[\s\S]*?storage\.syncWorkspaceEntities\(ownerId,null,\{replace:true\}\)/,
   'the upload coordinator must skip projection for snapshot-mode accounts and rebuild it before using an enabled Delta path');
 
+// A restored compatibility snapshot can advance its durable snapshot revision
+// without changing the entity workspace revision. Delta delivery must rebuild
+// that stale projection rather than treating it as an unrecoverable sync failure.
+const projectionRebuildPolicyStart = source.indexOf('function entityProjectionNeedsRebuild(');
+const projectionRebuildPolicyEnd = source.indexOf(
+  '\nasync function runStagingEntityDeltaSync', projectionRebuildPolicyStart
+);
+assert.ok(projectionRebuildPolicyStart >= 0 && projectionRebuildPolicyEnd > projectionRebuildPolicyStart,
+  'the DLA-10C projection-rebuild decision must remain a separately testable policy');
+const projectionPolicySandbox = {};
+vm.createContext(projectionPolicySandbox);
+vm.runInContext(
+  source.slice(projectionRebuildPolicyStart, projectionRebuildPolicyEnd) +
+    '\nglobalThis.entityProjectionNeedsRebuild = entityProjectionNeedsRebuild;',
+  projectionPolicySandbox,
+  { filename: 'dla10c-projection-rebuild-policy.js' }
+);
+for (const reason of [
+  'entity_projection_unavailable',
+  'stale_entity_projection',
+  'stale_entity_snapshot_projection'
+]) {
+  assert.equal(
+    projectionPolicySandbox.entityProjectionNeedsRebuild({ ok: false, reason }),
+    true,
+    reason + ' must trigger one guarded owner-scoped projection rebuild before Delta delivery'
+  );
+}
+for (const reason of [
+  'entity_projection_owner_unavailable',
+  'recovery-locked',
+  'workspace-removal-locked',
+  'indexeddb-unavailable',
+  'manifest-not-ready'
+]) {
+  assert.equal(
+    projectionPolicySandbox.entityProjectionNeedsRebuild({ ok: false, reason }),
+    false,
+    reason + ' must fail closed rather than attempting a projection rebuild'
+  );
+}
+assert.equal(
+  projectionPolicySandbox.entityProjectionNeedsRebuild({ ok: true }),
+  false,
+  'a verified projection must be reused without a rebuild'
+);
+
 // Hosted Delta must actively pull remote edits; local-save and reconnect-only triggers
 // leave an already-open second device stale indefinitely. Poll only after the gated
 // Delta path has returned a mechanically verified success, and pause while hidden/offline.
