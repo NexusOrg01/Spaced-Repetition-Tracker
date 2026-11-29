@@ -810,7 +810,8 @@ function makeAuthVerificationSandbox(getSession) {
     controlRefreshes: 0,
     schedules: 0,
     rotations: 0,
-    initializations: 0
+    initializations: 0,
+    uploadAborts: 0
   };
   const sandbox = {
     authSessionVerificationPending: true,
@@ -844,8 +845,12 @@ function makeAuthVerificationSandbox(getSession) {
     say(value) { messages.push(value); },
     rotateSessionContext(next) {
       metrics.rotations++;
+      if(sandbox.activeUploadScope)sandbox.activeUploadScope.abort();
       sandbox.sessionOwnerId = next && next.user ? next.user.id : null;
       sandbox.sessionEpoch++;
+    },
+    activeUploadScope: {
+      abort() { metrics.uploadAborts++; }
     },
     async initializeSession(next) {
       metrics.initializations++;
@@ -890,6 +895,8 @@ assert.equal(staleRefresh.sandbox.authSessionVerificationPending, false,
   'successful same-owner verification must release the temporary sync pause');
 assert.equal(staleRefresh.metrics.schedules, 1,
   'successful same-owner verification must resume the existing sync coordinator');
+assert.equal(staleRefresh.metrics.uploadAborts, 0,
+  'a stale auth notification verified as the same owner must not abort an in-flight local recovery');
 const confirmedAccountChange = await runAuthSessionRecheck(async () => ({
   data: { session: { user: { id: 'account-B' } } }, error: null
 }));
@@ -897,6 +904,8 @@ assert.equal(confirmedAccountChange.metrics.rotations, 1,
   'a mismatched refresh confirmed by getSession as Account B must perform the real identity rotation');
 assert.equal(confirmedAccountChange.metrics.initializations, 1,
   'a verified new owner must enter the normal owner-scoped initialization path');
+assert.equal(confirmedAccountChange.metrics.uploadAborts, 1,
+  'a confirmed identity change must still abort the previous owner’s in-flight recovery');
 
 // Repeated getSession failures (both { error } and rejected promises) must retain
 // the pending state, expose a truthful delayed status, and schedule fixed 15s retries.
@@ -1104,9 +1113,12 @@ assert.doesNotMatch(source,
 assert.match(source,
   /authSessionVerificationPending=true;[\s\S]*?verifyCurrentAuthSessionAfterMismatch\(\);/,
   'a mismatched refresh must request authoritative getSession verification rather than silently switching owners');
+assert.doesNotMatch(authListenerSource,
+  /if\(activeUploadScope\)activeUploadScope\.abort\(\);/,
+  'an unverified auth notification must not cancel an owner-scoped local recovery before getSession confirms an identity change');
 assert.match(source,
-  /authSessionVerificationPending=true;\s*if\(activeUploadScope\)activeUploadScope\.abort\(\);/,
-  'an already running cloud upload must be aborted while the auth owner is uncertain');
+  /function rotateSessionContext\(nextSession\)[\s\S]*?if\(activeUploadScope\)activeUploadScope\.abort\(\);/,
+  'a confirmed identity change must still abort the previous owner’s active recovery');
 assert.match(source,
   /status\('Account verification delayed'\);\s*say\('Checking the current account session before resuming cloud sync\. Your local workspace is hidden until session ownership is verified\.'\);/,
   'the mismatched auth event must hide the prior workspace while session ownership is uncertain');
