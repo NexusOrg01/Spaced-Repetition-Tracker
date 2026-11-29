@@ -178,6 +178,11 @@ assert.ok(fsrsSettingsSave.includes('const syncFeature =') && fsrsSettingsSave.i
 assert.ok(studyHub.includes('NexusFSRS.setSettings(fsState.fsrsSettings,{syncFeature:false,persist:false})') &&
   !studyHub.includes('NexusFSRS.setSettings(fsState.fsrsSettings,{syncFeature:false,persist:true})'),
   'Study Hub startup must apply feature-state FSRS settings without an independent pre-commit localStorage write');
+assert.ok(studyHub.includes('const saved=options.persist!==false?saveFs(null):true;') &&
+  studyHub.includes('return saved!==false;') &&
+  fsrsSettingsSave.includes('saved = root.NexusSetFeatureState(') &&
+  fsrsBundle.includes('if(saved!==false)notify("FSRS-6 settings saved. They apply to future reviews.");'),
+  'FSRS and feature-state callers must not report a successful save when the shared durable save path rejects synchronously');
 assert.ok(!fsrsBundle.includes('fsrsEnabled') && !fsrsBundle.includes('prevInterval') && !fsrsBundle.includes('old multiplier method') && fsrsBundle.includes('N.previewButtons(t || {})'), 'FSRS-6 must be the only topic-review scheduling path; legacy enable flags cannot select the old multiplier method');
 assert.ok(fsrsBundle.includes('if (retentionControl) retentionControl.value = String(settings.request_retention)') && fsrsBundle.includes('if (maximumControl) maximumControl.value = String(settings.maximum_interval)'), 'backup/cloud-applied FSRS tuning values must refresh already-mounted controls');
 assert.ok(backupUtils.includes('function normalizeFsrsSettings') && backupUtils.includes("fsrsSettings: normalizeFsrsSettings(input.fsrsSettings"), 'backup import/export normalization must validate FSRS settings');
