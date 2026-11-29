@@ -433,7 +433,7 @@ function scheduleRetry(){
   if(syncing||initializing){scheduleRetry();return;}
   const activeUserId=session&&session.user&&session.user.id,
    ownerMatches=!!activeUserId&&localStorage.getItem(OWNER_KEY)===activeUserId;
-  if(ready&&ownerMatches){upload();return;}
+  if(ready&&ownerMatches){schedule();return;}
   connect();
  },delay);
  syncDiag('sync-retry-scheduled',diagnosticWorkspace(),{
@@ -1909,6 +1909,139 @@ async function sameWorkspace(a,b,parentSignal){
   throw error;
  }finally{scope.clear();}
 }
+
+async function acknowledgeWorkspaceOperationsFromSnapshot(ownerId,remoteReadback,parentSignal){
+ const storage=window.NexusStorage;
+ if(!storage||typeof storage.isEnabled!=='function'||!storage.isEnabled()||
+    typeof storage.readWorkspacePendingOperations!=='function'||
+    typeof storage.acknowledgeWorkspacePendingOperations!=='function')
+  return {ok:true,skipped:true,acknowledgedCount:0,reason:'durable_workspace_outbox_unavailable'};
+ const operationEpoch=sessionEpoch;
+ await assertActiveUser(ownerId,operationEpoch);
+ const durableWorkspace=await storage.getWorkspace(ownerId);
+ if(!durableWorkspace||durableWorkspace.ownerId!==ownerId||
+    !Number.isSafeInteger(Number(durableWorkspace.revision))||
+    !Number.isSafeInteger(Number(durableWorkspace.workspaceRevision)))
+  return {ok:false,reason:'workspace_operation_snapshot_unavailable'};
+ const pending=await storage.readWorkspacePendingOperations(ownerId,100,{
+  allowStaleProjection:true,mode:'snapshot'
+ });
+ await assertActiveUser(ownerId,operationEpoch);
+ if(!pending||pending.ok!==true)
+  return {ok:false,reason:pending&&pending.reason||'workspace_operation_queue_unavailable'};
+ if(!Array.isArray(pending.operations)||!pending.operations.length)
+  return {ok:true,ownerId,mode:'snapshot',acknowledgedCount:0};
+ const local=snapshot(),durable={state:durableWorkspace.state,featureState:durableWorkspace.featureState};
+ if(!(await sameWorkspace(local,durable,parentSignal)))
+  return {ok:false,reason:'workspace_operation_local_snapshot_changed'};
+ const operations=pending.operations.slice().sort((a,b)=>Number(a.sequence)-Number(b.sequence));
+ const latest=operations[operations.length-1];
+ if(!latest||typeof latest.operationId!=='string'||typeof latest.requestHash!=='string'||
+    !Number.isSafeInteger(Number(latest.sequence))||
+    !(await sameWorkspace(latest.payload,local,parentSignal)))
+  return {ok:false,reason:'workspace_operation_latest_snapshot_mismatch'};
+ let verified=remoteReadback;
+ if(!verified||!verified.payload||typeof verified.updated_at!=='string'||!verified.updated_at)
+  verified=await fetchRemote(ownerId,null,parentSignal);
+ await assertActiveUser(ownerId,operationEpoch);
+ if(!verified||!verified.payload||typeof verified.updated_at!=='string'||!verified.updated_at||
+    !(await sameWorkspace(verified.payload,local,parentSignal)))
+  return {ok:false,reason:'workspace_operation_snapshot_readback_mismatch'};
+ const hasStorageRevision=Number.isSafeInteger(Number(latest.storageRevision))&&
+  Number(latest.storageRevision)===Number(durableWorkspace.revision);
+ if(!hasStorageRevision&&latest.storageRevision!==undefined)
+  return {ok:false,reason:'workspace_operation_latest_revision_unavailable'};
+ await assertActiveUser(ownerId,operationEpoch);
+ const acknowledged=await storage.acknowledgeWorkspacePendingOperations(ownerId,{
+  mode:'snapshot',workspaceRevision:Number(durableWorkspace.workspaceRevision),
+  storageRevision:Number(durableWorkspace.revision),latestOperationId:latest.operationId,
+  latestRequestHash:latest.requestHash,latestSequence:Number(latest.sequence),
+  snapshotUpdatedAt:verified.updated_at,
+  targetRevision:Number.isSafeInteger(Number(verified.revision))?Number(verified.revision):null,
+  remoteReadbackVerified:true,localWorkspaceMatched:true,
+  legacyStorageRevisionVerified:!hasStorageRevision
+ });
+ await assertActiveUser(ownerId,operationEpoch);
+ if(acknowledged&&acknowledged.ok===true)
+  syncDiag('workspace-operations-acknowledged',null,{mode:'snapshot',
+   acknowledgedCount:Number(acknowledged.acknowledgedCount)||0,
+   throughSequence:Number.isSafeInteger(acknowledged.throughSequence)?acknowledged.throughSequence:null});
+ return acknowledged||{ok:false,reason:'workspace_operation_acknowledgement_unavailable'};
+}
+async function acknowledgeWorkspaceOperationsFromDelta(ownerId,expectedCursor,parentSignal){
+ const storage=window.NexusStorage;
+ if(!storage||typeof storage.isEnabled!=='function'||!storage.isEnabled()||
+    typeof storage.readWorkspacePendingOperations!=='function'||
+    typeof storage.acknowledgeWorkspacePendingOperations!=='function')
+  return {ok:true,skipped:true,acknowledgedCount:0,reason:'durable_workspace_outbox_unavailable'};
+ const operationEpoch=sessionEpoch;
+ await assertActiveUser(ownerId,operationEpoch);
+ if(typeof storage.waitForWorkspaceEntitySync==='function'){
+  const projection=await storage.waitForWorkspaceEntitySync(ownerId);
+  await assertActiveUser(ownerId,operationEpoch);
+  if(!projection||projection.ok!==true)
+   return {ok:false,reason:projection&&projection.reason||'workspace_entity_projection_not_current'};
+ }
+ const pending=await storage.readWorkspacePendingOperations(ownerId,100);
+ await assertActiveUser(ownerId,operationEpoch);
+ if(!pending||pending.ok!==true)
+  return {ok:false,reason:pending&&pending.reason||'workspace_operation_queue_unavailable'};
+ if(!Array.isArray(pending.operations)||!pending.operations.length)
+  return {ok:true,ownerId,mode:'delta',acknowledgedCount:0};
+ const cursorRead=await storage.readWorkspaceEntityDeltaCursor(ownerId);
+ const cursor=cursorRead&&cursorRead.cursor||null;
+ if(!cursorRead||cursorRead.ok!==true||!cursor||cursorRead.exists!==true||
+    cursor.ownerId!==ownerId||cursor.generation!==cursorRead.generation||
+    cursor.requiresPull!==false||Number(cursor.publishRevision)!==Number(cursor.remoteHeadRevision)||
+    (expectedCursor&&(Number(cursor.publishRevision)!==Number(expectedCursor.publishRevision)||
+      Number(cursor.remoteHeadRevision)!==Number(expectedCursor.remoteHeadRevision)||
+      cursor.snapshotUpdatedAt!==expectedCursor.snapshotUpdatedAt||
+      cursor.generation!==expectedCursor.generation)))
+  return {ok:false,reason:'workspace_operation_delta_cursor_not_current'};
+ const outbox=await storage.readWorkspaceEntityOutboxGroups(ownerId,
+  Number(cursor.acknowledgedSequence),1000,1048576);
+ await assertActiveUser(ownerId,operationEpoch);
+ if(!outbox||outbox.unavailable||outbox.snapshotRequired||outbox.ownerId!==ownerId||
+    outbox.generation!==cursor.generation||
+    Number(outbox.workspaceRevision)!==Number(cursor.workspaceRevision)||
+    !Array.isArray(outbox.groups)||outbox.groups.length||outbox.hasMore===true)
+  return {ok:false,reason:outbox&&outbox.reason||'workspace_operation_delta_outbox_not_empty'};
+ const durableWorkspace=await storage.getWorkspace(ownerId);
+ if(!durableWorkspace||durableWorkspace.ownerId!==ownerId||
+    !Number.isSafeInteger(Number(durableWorkspace.revision))||
+    !Number.isSafeInteger(Number(durableWorkspace.workspaceRevision)))
+  return {ok:false,reason:'workspace_operation_snapshot_unavailable'};
+ const local=snapshot(),durable={state:durableWorkspace.state,featureState:durableWorkspace.featureState};
+ if(!(await sameWorkspace(local,durable,parentSignal)))
+  return {ok:false,reason:'workspace_operation_local_snapshot_changed'};
+ const operations=pending.operations.slice().sort((a,b)=>Number(a.sequence)-Number(b.sequence));
+ const latest=operations[operations.length-1];
+ if(!latest||typeof latest.operationId!=='string'||typeof latest.requestHash!=='string'||
+    !Number.isSafeInteger(Number(latest.sequence))||
+    !(await sameWorkspace(latest.payload,local,parentSignal)))
+  return {ok:false,reason:'workspace_operation_latest_snapshot_mismatch'};
+ const hasStorageRevision=Number.isSafeInteger(Number(latest.storageRevision))&&
+  Number(latest.storageRevision)===Number(durableWorkspace.revision);
+ if(!hasStorageRevision&&latest.storageRevision!==undefined)
+  return {ok:false,reason:'workspace_operation_latest_revision_unavailable'};
+ await assertActiveUser(ownerId,operationEpoch);
+ const acknowledgement=await storage.acknowledgeWorkspacePendingOperations(ownerId,{
+  mode:'delta',workspaceRevision:Number(durableWorkspace.workspaceRevision),
+  storageRevision:Number(durableWorkspace.revision),latestOperationId:latest.operationId,
+  latestRequestHash:latest.requestHash,latestSequence:Number(latest.sequence),
+  snapshotUpdatedAt:cursor.snapshotUpdatedAt,serverRevision:Number(cursor.publishRevision),
+  serverHeadRevision:Number(cursor.remoteHeadRevision),remoteReadbackVerified:true,
+  deltaOutboxEmpty:true,legacyStorageRevisionVerified:!hasStorageRevision
+ });
+ await assertActiveUser(ownerId,operationEpoch);
+ if(acknowledgement&&acknowledgement.ok===true)
+  syncDiag('workspace-operations-acknowledged',null,{mode:'delta',
+   acknowledgedCount:Number(acknowledgement.acknowledgedCount)||0,
+   throughSequence:Number.isSafeInteger(acknowledgement.throughSequence)?acknowledgement.throughSequence:null,
+   serverRevision:Number(cursor.publishRevision)});
+ return acknowledgement||{ok:false,reason:'workspace_operation_acknowledgement_unavailable'};
+}
+
 async function runStagingEntityDeltaSync(ownerId,signal,action={}){
  const operationEpoch=sessionEpoch;
  if(signal&&signal.aborted)throw syncCancelledError();
@@ -2358,6 +2491,9 @@ async function runStagingEntityDeltaSync(ownerId,signal,action={}){
   if(!verified)return {ok:false,retryable:true,snapshotRequired:true,
    reason:'post_recovery_delta_sync_failed',recoveryTriggerReason:triggerReason||'other',
    verificationReason};
+  const operationAcknowledgement=await acknowledgeWorkspaceOperationsFromDelta(ownerId,cursor,signal);
+  if(!operationAcknowledgement||operationAcknowledgement.ok!==true)
+   return {ok:false,reason:operationAcknowledgement&&operationAcknowledgement.reason||'workspace_operation_acknowledgement_failed'};
   return {...verification,recovered:true,recoveryResumed:resumed===true,
    recoveryTriggerReason:triggerReason||'other',
    recoverySnapshotRevision:Number.isSafeInteger(Number(recovered&&recovered.snapshotRevision))
@@ -2479,7 +2615,12 @@ async function runStagingEntityDeltaSync(ownerId,signal,action={}){
     }
    }
   }
-  if(result&&result.ok===true)return {...result,cursor};
+  if(result&&result.ok===true){
+   const operationAcknowledgement=await acknowledgeWorkspaceOperationsFromDelta(ownerId,cursor,signal);
+   if(!operationAcknowledgement||operationAcknowledgement.ok!==true)
+    result={ok:false,reason:operationAcknowledgement&&operationAcknowledgement.reason||'workspace_operation_acknowledgement_failed'};
+   else return {...result,cursor};
+  }
  }
  const needsRecovery=!!(result&&(result.conflict||result.snapshotRequired||
    result.requiresSnapshotReconciliation||
@@ -2740,7 +2881,7 @@ async function performUpload(){
    uploaded=true;
    return true;
   }
-  let pending=null;
+  let pending=null,verifiedSnapshotReadback=null;
   if(queue){
    try{pending=queue.getPending(localStorage,uploadUserId);}
    catch(error){
@@ -2766,6 +2907,11 @@ async function performUpload(){
     if(deltaBootstrap.delta){
      await uploadScope.race(flushDurableLocalWrites(uploadScope.signal),'local sync persistence');status('Synced');uploaded=true;return true;
     }
+    const operationAcknowledgement=await uploadScope.race(
+     acknowledgeWorkspaceOperationsFromSnapshot(uploadUserId,null,uploadScope.signal),
+     'verified baseline workspace-operation acknowledgement');
+    if(!operationAcknowledgement||operationAcknowledgement.ok!==true)
+     throw Object.assign(new Error('The verified snapshot baseline did not safely acknowledge the durable workspace operation queue.'),{code:'NEXUS_WORKSPACE_OPERATION_ACK_PENDING'});
     await uploadScope.race(flushDurableLocalWrites(uploadScope.signal),'local sync persistence');status('Synced');uploaded=true;return true;
    }
   }
@@ -2787,6 +2933,7 @@ async function performUpload(){
    const before=await fetchRemote(uploadUserId,null,uploadScope.signal);
    await assertUploadOwner();
    if(before&&before.payload&&(await sameWorkspace(before.payload,payload,uploadScope.signal))){
+     verifiedSnapshotReadback=before;
      syncDiag('upload-skipped-cloud-already-matches',before.payload,{matchesAttempted:true});
     lastRemoteStamp=before.updated_at||null;
     queue.rememberBase(localStorage,uploadUserId,before.payload,lastRemoteStamp);
@@ -2796,6 +2943,13 @@ async function performUpload(){
     if(!deltaBootstrap.ok)throw Object.assign(new Error(
      'The cloud snapshot is verified, but the Production Delta re-enrollment check could not be completed safely.'
     ),{code:'NEXUS_DELTA_STAGING_SYNC_BLOCKED'});
+    if(!deltaBootstrap.delta){
+     const operationAcknowledgement=await uploadScope.race(
+      acknowledgeWorkspaceOperationsFromSnapshot(uploadUserId,before,uploadScope.signal),
+      'verified existing snapshot workspace-operation acknowledgement');
+     if(!operationAcknowledgement||operationAcknowledgement.ok!==true)
+      throw Object.assign(new Error('The verified cloud snapshot did not safely acknowledge the durable workspace operation queue.'),{code:'NEXUS_WORKSPACE_OPERATION_ACK_PENDING'});
+    }
     await uploadScope.race(flushDurableLocalWrites(uploadScope.signal),'local sync persistence');status('Synced');uploaded=true;return true;
    }
    const actualStamp=before&&before.updated_at?before.updated_at:null;
@@ -2805,6 +2959,7 @@ async function performUpload(){
    const writeResult=await uploadScope.race(writeRemoteSnapshot(uploadUserId,payload,pending.baseServerVersion,stamp,uploadScope.signal),'cloud snapshot upload');
    const verify=await fetchRemote(uploadUserId,writeResult,uploadScope.signal);
    await assertUploadOwner();
+   verifiedSnapshotReadback=verify;
    const verificationMatches=!!(verify&&verify.payload&&await sameWorkspace(verify.payload,payload,uploadScope.signal));syncDiag('upload-verification-readback',verify&&verify.payload,{readbackHasPayload:!!(verify&&verify.payload),matchesAttempted:verificationMatches});if(!verificationMatches){const conflict=new Error('The remote cloud snapshot changed during write verification.');conflict.code='NEXUS_CLOUD_CONFLICT';throw conflict;}
    lastRemoteStamp=verify.updated_at||stamp;
    queue.rememberBase(localStorage,uploadUserId,verify.payload,lastRemoteStamp);
@@ -2815,6 +2970,7 @@ async function performUpload(){
    const writeResult=await uploadScope.race(writeRemoteSnapshot(uploadUserId,payload,priorStamp,stamp,uploadScope.signal),'cloud snapshot upload');
    const verify=await fetchRemote(uploadUserId,writeResult,uploadScope.signal);
    await assertUploadOwner();
+   verifiedSnapshotReadback=verify;
    if(!verify||!verify.payload||!(await sameWorkspace(verify.payload,payload,uploadScope.signal))){const conflict=new Error('The remote cloud snapshot changed during write verification.');conflict.code='NEXUS_CLOUD_CONFLICT';throw conflict;}
    lastRemoteStamp=verify.updated_at||stamp;
    if(queue){
@@ -2829,6 +2985,13 @@ async function performUpload(){
   if(!deltaBootstrap.ok)throw Object.assign(new Error(
    'The snapshot was verified, but Production Delta activation could not be verified. Snapshot writes remain paused.'
   ),{code:'NEXUS_DELTA_STAGING_SYNC_BLOCKED'});
+  if(!deltaBootstrap.delta){
+   const operationAcknowledgement=await uploadScope.race(
+    acknowledgeWorkspaceOperationsFromSnapshot(uploadUserId,verifiedSnapshotReadback,uploadScope.signal),
+    'verified new snapshot workspace-operation acknowledgement');
+   if(!operationAcknowledgement||operationAcknowledgement.ok!==true)
+    throw Object.assign(new Error('The verified cloud snapshot did not safely acknowledge the durable workspace operation queue.'),{code:'NEXUS_WORKSPACE_OPERATION_ACK_PENDING'});
+  }
   await uploadScope.race(flushDurableLocalWrites(uploadScope.signal),'local sync persistence');status('Synced');uploaded=true;
  }catch(e){
   if(e&&e.code==='NEXUS_SYNC_CANCELLED')return false;
@@ -2864,6 +3027,12 @@ async function performUpload(){
     if(localStorage.getItem(OWNER_KEY)===uploadUserId&&session&&session.user.id===uploadUserId)retryReconcileAfterConflict=true;
    }
    if(!alreadyCommitted){ready=false;status('Cloud conflict');say(retryReconcileAfterConflict?'Another device changed this account’s cloud backup at the same time. Your local snapshot is preserved. Nexus is reopening the latest revision to merge both workspaces automatically.':'The cloud conflict could not be verified automatically. Your local data and pending snapshot are preserved. Reconnect before retrying.');}
+  }
+  else if(e&&e.code==='NEXUS_WORKSPACE_OPERATION_ACK_PENDING'){
+   const ownerStillMatches=!!(session&&session.user&&session.user.id===uploadUserId&&localStorage.getItem(OWNER_KEY)===uploadUserId);
+   ready=ownerStillMatches;status(ownerStillMatches?'Sync pending':'Account verification delayed');
+   say('Cloud read-back completed, but the durable workspace operation queue could not yet be acknowledged safely. Local work remains preserved and Nexus will retry automatically.');
+   scheduleRetry();
   }
   else if(e&&e.code==='NEXUS_DELTA_STAGING_SYNC_BLOCKED'){
    const ownerStillMatches=!!(session&&session.user&&session.user.id===uploadUserId&&localStorage.getItem(OWNER_KEY)===uploadUserId);
@@ -2935,7 +3104,24 @@ function recordWorkspaceSave(payload,reason){
   console.error('Nexus could not queue the latest local workspace safely',e);
  }
 }
-function schedule(){if(authSessionVerificationPending||deletingAccount||!localQueueHealthy||!client||!session||!ready||(typeof navigator!=='undefined'&&!navigator.onLine))return;clearTimeout(timer);timer=setTimeout(()=>{if(syncing){pendingSync=true;return;}upload();},650);}
+function schedule(){
+ if(authSessionVerificationPending||deletingAccount||!localQueueHealthy||!client||!session||!ready||
+    (typeof navigator!=='undefined'&&!navigator.onLine))return;
+ clearTimeout(timer);
+ const expectedEpoch=sessionEpoch,expectedOwner=session&&session.user&&session.user.id||null;
+ timer=setTimeout(()=>{
+  timer=null;
+  const dispatch=()=>{
+   if(authSessionVerificationPending||deletingAccount||!localQueueHealthy||!client||!session||!ready||
+      sessionEpoch!==expectedEpoch||!expectedOwner||!session.user||session.user.id!==expectedOwner||
+      (typeof navigator!=='undefined'&&!navigator.onLine))return;
+   if(syncing){pendingSync=true;return;}
+   upload();
+  };
+  if(typeof window.requestIdleCallback==='function')window.requestIdleCallback(dispatch,{timeout:1800});
+  else setTimeout(dispatch,0);
+ },650);
+}
 function createSafeAuthStorage(storage){
   // A literal "undefined" or other invalid value in Supabase's persisted
   // session key can make auth initialization throw before account sync starts.

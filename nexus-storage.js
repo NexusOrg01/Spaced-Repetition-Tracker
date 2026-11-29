@@ -1953,8 +1953,9 @@
         if(mode==='delta'){
           const projectionSnapshotRevision=Number(manifest.sourceWorkspaceSnapshotRevision);
           if(Number(manifest.sourceWorkspaceRevision)!==currentWorkspaceRevision||
-             !Number.isSafeInteger(projectionSnapshotRevision)||
-             projectionSnapshotRevision!==currentStorageRevision){
+             (manifest.sourceWorkspaceSnapshotRevision===undefined
+               ?proof.legacyStorageRevisionVerified!==true
+               :(!Number.isSafeInteger(projectionSnapshotRevision)||projectionSnapshotRevision!==currentStorageRevision))){
             set({ok:false,reason:'workspace_outbox_projection_not_current',acknowledgedCount:0});return;
           }
           const cursor=values.cursor,publishRevision=Number(proof.serverRevision),
@@ -1991,10 +1992,12 @@
           previousSequence=Number(row.sequence);
         }
         const latest=sorted[sorted.length-1];
+        const latestStorageRevisionMatches=latest&&latest.storageRevision!==undefined
+          ?Number(latest.storageRevision)===currentStorageRevision
+          :proof.legacyStorageRevisionVerified===true;
         if(!latest||latest.operationId!==proof.latestOperationId||
            latest.requestHash!==proof.latestRequestHash||
-           Number(latest.sequence)!==Number(proof.latestSequence)||
-           Number(latest.storageRevision)!==currentStorageRevision){
+           Number(latest.sequence)!==Number(proof.latestSequence)||!latestStorageRevisionMatches){
           set({ok:false,reason:'workspace_outbox_latest_operation_changed',acknowledgedCount:0});return;
         }
         const acknowledgedAt=timestamp(),targetRevision=mode==='delta'

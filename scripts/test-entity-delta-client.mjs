@@ -1010,6 +1010,22 @@ function coordinatorHarness(options={}){
   );
   assert.equal(limited.ok,false,'reconstruction must enforce its total group budget');
   assert.equal(limited.reason,'remote_reconciliation_group_limit');
+  let cooperativeYields=0;
+  const originalSetTimeout=sandbox.setTimeout;
+  sandbox.setTimeout=(callback,delay,...args)=>{
+    if(delay===0)cooperativeYields++;
+    return originalSetTimeout(callback,delay,...args);
+  };
+  const cooperative=await window.NexusEntityDeltaSync.reconstructRemoteSnapshotCooperatively(
+    baseSnapshot,remoteGroups,0,3,{yieldEveryGroups:1}
+  );
+  sandbox.setTimeout=originalSetTimeout;
+  const synchronous=window.NexusEntityDeltaSync.reconstructRemoteSnapshot(baseSnapshot,remoteGroups,0,3);
+  assert.equal(cooperative.ok,true);
+  assert.equal(cooperative.cooperative,true);
+  assert.equal(cooperative.throughRevision,3);
+  assert.ok(cooperativeYields>=2);
+  assert.deepEqual(cooperative.payload,synchronous.payload);
 }
 
 {

@@ -30,6 +30,17 @@ const timeoutBudgetMatch = source.match(/const SYNC_REQUEST_TIMEOUT_MS=([0-9]+),
 assert.ok(timeoutBudgetMatch, 'the upload and initialization safety deadlines must remain explicit and testable');
 assert.ok(Number(timeoutBudgetMatch[2]) > Number(timeoutBudgetMatch[1]),
   'session initialization must not cancel a valid upload/recovery before its own bounded sync deadline');
+const cooperativeScheduleStart=source.indexOf('function schedule(){');
+const cooperativeScheduleEnd=source.indexOf(String.fromCharCode(10)+'function createSafeAuthStorage',cooperativeScheduleStart);
+assert.ok(cooperativeScheduleStart>=0&&cooperativeScheduleEnd>cooperativeScheduleStart,
+  'the background save scheduler must remain independently testable');
+const cooperativeSchedule=source.slice(cooperativeScheduleStart,cooperativeScheduleEnd);
+assert.ok(cooperativeSchedule.includes('requestIdleCallback'));
+assert.ok(cooperativeSchedule.includes('timeout:1800'));
+assert.ok(cooperativeSchedule.includes('expectedEpoch'));
+assert.ok(cooperativeSchedule.includes('expectedOwner'));
+assert.match(source,/acknowledgeWorkspaceOperationsFromDelta/);
+assert.match(source,/acknowledgeWorkspaceOperationsFromSnapshot/);
 
 const markerHelperStart = source.indexOf('function restoreVerifiedChunkedDeltaMarker(');
 const markerHelperEnd = source.indexOf('\nasync function fetchRemote', markerHelperStart);
