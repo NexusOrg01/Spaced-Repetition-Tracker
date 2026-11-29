@@ -157,7 +157,7 @@ function sanitizeSyncDiagEvent(event){
   if(value===null)safe[key]=null;
   else if(Number.isSafeInteger(value)&&value>=0)safe[key]=Math.min(value,100000000);
  }
- const booleanFields=['hasPayload','hasUpdatedAt','chunkDataIncluded','activeAccountPresent','ownerMatches','chunkStorageUnavailable','cleanupBacklogMayRemain','cleanupFailed','priorQueueRetainedForRecovery','storageEnabled','cooperative','queueRebuilt','ready','remoteHadPayload','remoteHasPayload','hasSession','ownerPresent','ownerVerified','ok','resumed','hasQueue','skipped','fromPending','hasPending','matchesAttempted','readbackHasPayload','hadPending','compactionPending','cleanupPending','projectionRebuildAttempted','projectionRebuildOk','projectionRevisionMatches','baselineRestored','recovered','cloudVerificationPending','triggerConflict','triggerSnapshotRequired','triggerRequiresSnapshotReconciliation','cursorRequiresPull','projectionReused','timedOut','same','reused','remoteReadbackVerified','pendingLocalChangesPreserved','acknowledged','retryScheduled','alreadyScheduled','pendingSnapshotClear','retryable','snapshotRequired','candidateDigestMatches','expectedHeadRevisionMatches',
+ const booleanFields=['hasPayload','hasUpdatedAt','chunkDataIncluded','activeAccountPresent','ownerMatches','chunkStorageUnavailable','cleanupBacklogMayRemain','cleanupFailed','priorQueueRetainedForRecovery','storageEnabled','cooperative','projectionPruneScheduled','queueRebuilt','ready','remoteHadPayload','remoteHasPayload','hasSession','ownerPresent','ownerVerified','ok','resumed','hasQueue','skipped','fromPending','hasPending','matchesAttempted','readbackHasPayload','hadPending','compactionPending','cleanupPending','projectionRebuildAttempted','projectionRebuildOk','projectionRevisionMatches','baselineRestored','recovered','cloudVerificationPending','triggerConflict','triggerSnapshotRequired','triggerRequiresSnapshotReconciliation','cursorRequiresPull','projectionReused','timedOut','same','reused','remoteReadbackVerified','pendingLocalChangesPreserved','acknowledged','retryScheduled','alreadyScheduled','pendingSnapshotClear','retryable','snapshotRequired','candidateDigestMatches','expectedHeadRevisionMatches',
  'snapshotRevisionMatches','baseUpdatedAtMatches','exactAlreadyPublishedSnapshotMatches',
  'remotePayloadMatches','remotePayloadDigestMatches','remoteStateMatches','remoteUpdatedAtMatches',
  'remoteSnapshotRevisionMatches','remoteHeadRevisionMatches','remoteCompactedThroughMatches',
@@ -2325,6 +2325,7 @@ async function runStagingEntityDeltaSync(ownerId,signal,action={}){
       projectionPruneRowsRemoved:safeProjectionMetric(rebuilt&&rebuilt.prunedRows),
       projectionOutboxPruneDurationMs:safeProjectionMetric(rebuilt&&rebuilt.outboxPruneDurationMs),
       projectionOutboxPruneRowsRemoved:safeProjectionMetric(rebuilt&&rebuilt.prunedOutboxRows),
+      projectionPruneScheduled:!!(rebuilt&&rebuilt.pruneScheduled===true),
       projectionTransactionWaitDurationMs:safeProjectionMetric(rebuilt&&rebuilt.transactionWaitDurationMs),
       projectionTransactionCount:safeProjectionMetric(rebuilt&&rebuilt.transactionCount),
       projectionKeyRangeWaitDurationMs:safeProjectionMetric(rebuilt&&rebuilt.keyRangeWaitDurationMs),
