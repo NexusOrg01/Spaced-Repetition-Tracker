@@ -58,7 +58,7 @@ const safeEntityRecoveryEvent=JSON.parse(JSON.stringify(sanitizerSandbox.result)
 assert.deepEqual(safeEntityRecoveryEvent,{
  at:entityRecoveryEvent.at,stage:'offline-account-entity-recovery',
  workspace:{streamCount:2,subjectCount:4,topicCount:91,reviewHistoryCount:23},
- ownerVerified:true,queueRebuilt:false
+ ownerVerified:true,queueRebuilt:false,source:'other'
 },'entity recovery diagnostics must retain aggregate counts and approved flags only');
 
 const projectionEvent={
