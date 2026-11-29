@@ -988,7 +988,7 @@
         for(const group of page.groups){
           await assertOwner(owner);
           const applied=await storage.applyWorkspaceEntityDeltaGroup(
-            owner,group,Number(cursor.publishRevision),page.headRevision);
+            owner,group,Number(cursor.publishRevision),page.headRevision,{signal:readOptions.signal||null});
           if(!applied||applied.ok!==true){
             return {ok:false,snapshotRequired:!!(applied&&applied.snapshotRequired),
               reason:applied&&applied.reason||'remote_entity_apply_failed',
@@ -1026,6 +1026,7 @@
           headRevision:page.headRevision,requiresPull:cursor.requiresPull===true,
           morePending:cursor.requiresPull===true,cursorRecovery};
       }catch(error){
+        if(readOptions.signal&&readOptions.signal.aborted)throw error;
         return unavailable('account_or_remote_apply_verification_failed',{
           retryable:true,errorCode:String(error&&error.code||'unknown')
         });
