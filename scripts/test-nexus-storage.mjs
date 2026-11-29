@@ -3537,6 +3537,7 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const reloaded=loadApi(makeWindow(native,idb));
   assert.equal(await reloaded.api.bootstrap(),true,'the integrated workspace and outbox must survive browser reload');
   const reloadedQueue=loadQueueStack(reloaded.context);
+  const reloadedStorage=reloaded.context.window.localStorage;
   const getReloadedOutboxRows=()=>idb.databases.get('nexus-workspace-v1').stores.get('outbox');
   const afterReload=await reloaded.api.readWorkspacePendingOperations(ownerA);
   assert.equal(afterReload.ok,true);
@@ -3655,7 +3656,6 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   // Exercise the hard 100-operation bound and dependency closure. A pending
   // predecessor referenced by an attempted operation must not be discarded.
   const stateC=makeState('topic-C','C0'),featuresC=makeFeatures();
-  const reloadedStorage=reloaded.context.window.localStorage;
   const switchC=await switchOwner(reloaded.api,reloadedStorage,ownerC,stateC,featuresC);
   assert.ok(switchC.projection&&switchC.projection.generation);
   const c1State=clone(stateC);c1State.topics[0].name='C1';
