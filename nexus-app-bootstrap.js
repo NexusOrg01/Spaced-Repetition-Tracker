@@ -79,7 +79,7 @@
     let durableStorage = false;
     if (window.NexusStorage && typeof window.NexusStorage.bootstrap === 'function') {
       try {
-        durableStorage = await window.NexusStorage.bootstrap({ hydrateEntities: true });
+        durableStorage = await window.NexusStorage.bootstrap();
       } catch (error) {
         console.error('Nexus storage bootstrap failed; using the browser-storage fallback.', error);
       }
