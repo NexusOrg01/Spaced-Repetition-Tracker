@@ -1720,6 +1720,8 @@
           const details={durationMs:Math.max(0,Date.now()-startedAt),ok};
           if(!ok&&result&&typeof result==='object'){
             if(typeof result.reason==='string')details.failureReason=result.reason.slice(0,96);
+            if(Number.isSafeInteger(result.pendingLocalChangeCount)&&result.pendingLocalChangeCount>=0)
+              details.pendingLocalChangeCount=result.pendingLocalChangeCount;
             if(result.retryable===true||result.retryable===false)details.retryable=result.retryable;
             if(result.snapshotRequired===true||result.snapshotRequired===false)
               details.snapshotRequired=result.snapshotRequired;
