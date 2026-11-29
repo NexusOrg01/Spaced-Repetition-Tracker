@@ -320,7 +320,7 @@ const importSandbox={
   NexusRebuildEntityProjection:async()=>{projectionRebuilds++;},
   NexusCloudSync:{schedule(){cloudSchedules++;}}
  },
- state:importState,fsState:featureState,localStorage:{},
+ state:importState,fsState:featureState,localStorage:{getItem:key=>null},
  clone:value=>JSON.parse(JSON.stringify(value)),
  fid:()=> 'generated-'+(++generatedId),
  today:()=> '2026-11-16',

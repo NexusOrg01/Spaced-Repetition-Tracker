@@ -105,6 +105,66 @@ assert.ok(studyHub.includes("window.NexusTrackerEntityDeleteChange('topics',t.id
   studyHub.includes("entityChangeCount<=1000?save({entityChanges:[...chosen.map(t=>window.NexusTrackerEntityDeleteChange('topics',t.id)),...deletedHistory.map(h=>window.NexusTrackerEntityDeleteChange('history',h.id))]}):save({replaceEntities:true})"),
   'bulk deletion must publish topic/history deltas for bounded batches and use replacement for oversized batches');
 
+const coreSaveStart=appCore.indexOf('function save(options={}){');
+const coreSaveEnd=appCore.indexOf('window.NexusRebuildEntityProjection=',coreSaveStart);
+const coreSaveBody=coreSaveStart>=0&&coreSaveEnd>coreSaveStart?appCore.slice(coreSaveStart,coreSaveEnd):'';
+assert.ok(coreSaveBody.includes('window.NexusOfflineSyncQueue.commitWorkspace')&&
+  coreSaveBody.includes('window.NexusTrackDurableSave(storage.flush())')&&
+  coreSaveBody.includes('durablePromise:durableFlush'),
+  'topic edits, review/history pairs, tracker CRUD, and Undo must share the atomic workspace queue and await its durable IndexedDB boundary before reporting Saved');
+
+const hubSaveStart=studyHub.indexOf('function saveFs(entityChanges=[]){');
+const hubSaveEnd=studyHub.indexOf('window.NexusFeatureStorageKey=',hubSaveStart);
+const hubSaveBody=hubSaveStart>=0&&hubSaveEnd>hubSaveStart?studyHub.slice(hubSaveStart,hubSaveEnd):'';
+assert.ok(hubSaveBody.includes('window.NexusOfflineSyncQueue.commitWorkspace')&&
+  hubSaveBody.includes('window.NexusTrackDurableSave(storage.flush())')&&
+  hubSaveBody.includes('durablePromise:durableFlush'),
+  'all ordinary Study Hub changes must use the same durable workspace transaction rather than a second local-only write');
+
+const csvImportStart=studyHub.indexOf('async function importTopicCsv(file){');
+const csvImportEnd=studyHub.indexOf('function backupPayload()',csvImportStart);
+const csvImportBody=csvImportStart>=0&&csvImportEnd>csvImportStart?studyHub.slice(csvImportStart,csvImportEnd):'';
+assert.ok(csvImportBody.includes('commitWorkspace')&&csvImportBody.includes('replaceEntities:true')&&
+  csvImportBody.includes('await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());')&&
+  csvImportBody.includes('state=nextState;'),
+  'CSV import must commit its owner snapshot, revision, legacy queue and replacement envelope before swapping the in-memory workspace or reporting completion');
+
+const restoreStart=studyHub.indexOf('async function restoreOrMerge(file){');
+const restoreEnd=studyHub.indexOf('function formatElapsed(ms)',restoreStart);
+const restoreBody=restoreStart>=0&&restoreEnd>restoreStart?studyHub.slice(restoreStart,restoreEnd):'';
+assert.ok(restoreBody.includes('commitWorkspace')&&restoreBody.includes("archivePending:mode==='REPLACE'")&&
+  restoreBody.includes('await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());')&&
+  restoreBody.includes('committed=true;')&&restoreBody.includes('state=nextState;')&&restoreBody.includes('fsState=nextFeatures;'),
+  'JSON MERGE/REPLACE restore must use the shared queue, preserve archived pending state when replacing, and wait for durable commit before applying the restored state');
+
+const resetStart=studyHub.indexOf('resetAll=async function(){');
+const resetEnd=studyHub.indexOf('// Gentle reminder check',resetStart);
+const resetBody=resetStart>=0&&resetEnd>resetStart?studyHub.slice(resetStart,resetEnd):'';
+assert.ok(resetBody.includes('commitWorkspace')&&resetBody.includes('archivePending:true')&&
+  resetBody.includes("reason:'manual-reset'")&&
+  resetBody.includes('await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());')&&
+  resetBody.includes('state=resetState;fsState=resetFeatures;'),
+  'full workspace reset must archive pending work and durably commit the owner-scoped empty replacement before changing the active state');
+
+const appImportStart=appCore.indexOf('async function importBackup(file){');
+const appImportEnd=appCore.indexOf('function clearHistory()',appImportStart);
+const appImportBody=appImportStart>=0&&appImportEnd>appImportStart?appCore.slice(appImportStart,appImportEnd):'';
+assert.ok(appImportBody.includes('save({replaceEntities:true})')&&appImportBody.includes("notify('Backup restored.',true)"),
+  'the core JSON backup import must use the same replacement commit and durable-save notification gate');
+
+const undoStartForSave=appCore.indexOf('function undo(){');
+const undoEndForSave=appCore.indexOf('function subjectFor',undoStartForSave);
+const undoSaveBody=undoStartForSave>=0&&undoEndForSave>undoStartForSave?appCore.slice(undoStartForSave,undoEndForSave):'';
+assert.ok(undoSaveBody.includes('const persisted=save({replaceEntities:true});'),
+  'Undo must rebuild the owner projection through the same durable workspace commit path');
+
+const bulkStart=studyHub.indexOf('function bulkAction(action){');
+const bulkEnd=studyHub.indexOf('function savePaper(e){',bulkStart);
+const bulkBody=bulkStart>=0&&bulkEnd>bulkStart?studyHub.slice(bulkStart,bulkEnd):'';
+assert.ok(bulkBody.includes('save({entityChanges:')&&bulkBody.includes('save({replaceEntities:true})')&&
+  bulkBody.includes('saveTopicEntityChanges(chosen)')&&bulkBody.includes('saveFs();'),
+  'supported bulk delete, update and Study Hub scheduling actions must route their tracker and feature changes through the durable save helpers');
+
 
 const integrationAt = bundle.indexOf('nexus-fsrs.js — glue between Nexus topics');
 const coreEnd = integrationAt > 0 ? bundle.lastIndexOf('/*!', integrationAt) : -1;
@@ -166,12 +226,17 @@ assert.ok(!html.includes('<script defer src="./fsrs-bundle.js"></script>') &&
   fsrsRuntimeAssets.indexOf('fsrs-bundle.js') > fsrsRuntimeAssets.indexOf('app-core.js') &&
   fsrsRuntimeAssets.indexOf('fsrs-bundle.js') < fsrsRuntimeAssets.indexOf('study-hub.js'),
   'the FSRS integration must load after tracker core initialization and before Study Hub');
-assert.ok(bundle.includes('save = function () { persistCards(); return baseSave.apply(this, arguments); }'),
-  'FSRS memory state must be persisted whenever Nexus saves tracker data');
-assert.ok(bundle.includes('saveReview = function (rating)') && bundle.includes('t.fsrs = pending.fsrs;'),
-  'a successful review must persist the computed FSRS memory state on its topic');
-assert.ok(bundle.includes('if (/^\\d{4}-\\d{2}-\\d{2}$/.test(customDue)) pending.fsrs.due = customDue;'),
-  'a user-selected due date must override the FSRS due date without discarding the memory update');
+assert.ok(bundle.includes('window.NexusGetFSRSCardsSnapshot = () => JSON.stringify(cardsSnapshot());') &&
+  appSource.includes('const fsrsCardsSnapshot=window.NexusGetFSRSCardsSnapshot?.();') &&
+  appSource.includes("workspaceEntries.push({key:'nexus.fsrs.cards.v1',value:fsrsCardsSnapshot});"),
+  'FSRS memory cache must be staged inside the same durable tracker workspace transaction, not written by a second save hook');
+assert.ok(appSource.includes("const fsrsReview=window.NexusFSRS&&typeof window.NexusFSRS.review==='function'") &&
+  appSource.includes('if(fsrsReview)t.fsrs=fsrsReview.fsrs;') &&
+  appSource.includes("trackerEntityPutChange('topics',t,'keep')") &&
+  appSource.includes("trackerEntityPutChange('history',reviewEntry,'prepend')"),
+  'a successful review must persist its FSRS memory update, topic schedule, and history row in one durable workspace operation');
+assert.ok(appSource.includes('if(fsrsReview&&customDueInput)fsrsReview.fsrs.due=customDueInput;'),
+  'a user-selected due date must override the FSRS due date without discarding the memory update before the durable review commit');
 assert.ok(bundle.includes('function ensureMigrated()') && bundle.includes('N.migrateTopic(t, hs)'),
   'existing review history must be available for FSRS state migration');
 assert.ok(appSource.includes('focus=window.NexusBackupRestoreUtils.sanitizeFocusState(x)'), 'saved focus timestamps must be sanitized before initializing the timer');
@@ -235,7 +300,7 @@ assert.ok(studyHub.includes('for(const record of history){') && studyHub.include
   !studyHub.includes('const reviews=history.map(') && !studyHub.includes('const sessions=studyLogs.map('),
   'activity analytics must aggregate source records directly instead of allocating full-size wrapper arrays');
 const ordinarySaveStart=appCore.indexOf('function save(options={}){');
-const ordinarySaveEnd=appCore.indexOf('window.NexusRebuildEntityProjection=()=>{',ordinarySaveStart);
+const ordinarySaveEnd=appCore.indexOf('window.NexusRebuildEntityProjection=',ordinarySaveStart);
 const ordinarySaveBody=ordinarySaveStart>=0&&ordinarySaveEnd>ordinarySaveStart
   ?appCore.slice(ordinarySaveStart,ordinarySaveEnd):'';
 const catalogueRepairStart=appCore.indexOf('onCatalogLoaded:()=>{');
@@ -356,7 +421,7 @@ assert.ok(durableStorage.includes('const ownerEntry = normalized.find(entry => e
 assert.ok(offlineQueue.includes('if(value.length>MAX_COMPACT_DECODE_BYTES)return value;') &&
   offlineQueue.includes("oversized.code='NEXUS_OFFLINE_QUEUE_TOO_LARGE'"),
   'the offline queue must never write a compact stream that its decoder will later refuse');
-const offlineRecoveryStart = cloudSync.indexOf('async function recoverCachedWorkspaceForOfflineAccount(userId)');
+const offlineRecoveryStart = cloudSync.indexOf('async function recoverCachedWorkspaceForOfflineAccount(userId,parentSignal)');
 const offlineRecoveryEnd = cloudSync.indexOf('async function initializeSession(s)', offlineRecoveryStart);
 const offlineRecovery = offlineRecoveryStart >= 0 && offlineRecoveryEnd > offlineRecoveryStart
   ? cloudSync.slice(offlineRecoveryStart, offlineRecoveryEnd)
@@ -365,8 +430,11 @@ assert.ok(offlineRecovery.includes("if(currentOwner===userId){") &&
   offlineRecovery.includes("error.code!=='NEXUS_OFFLINE_QUEUE_TOO_LARGE'") &&
   offlineRecovery.includes("rebuildOversizedOfflineQueue(queue,userId,snapshot()") &&
   offlineRecovery.includes("if(oversizedQueueDetected){") &&
-  offlineRecovery.includes("rebuildOversizedOfflineQueue(queue,userId,snapshot()"),
-  'queue recovery must work for both the active account and a different account restored from its own IndexedDB/base workspace');
+  offlineRecovery.includes("durableReadScope.race(accountStorage.getWorkspace(userId)") &&
+  offlineRecovery.includes("const pending=queue&&queue.getPending(localStorage,userId);") &&
+  offlineRecovery.includes("const base=queue&&queue.getBase(localStorage,userId);") &&
+  offlineRecovery.includes("await flushDurableLocalWrites(parentSignal);"),
+  'queue recovery must remain owner-scoped for active, IndexedDB, pending-queue, and verified-base restoration paths and flush the restored workspace durably');
 
 assert.ok(studyHub.includes('function openAnalyticsPdfDialog()') &&
   studyHub.includes('function resolvePdfExportSelection(dialog)') &&

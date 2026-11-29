@@ -8,6 +8,8 @@ import vm from 'node:vm';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const source = readFileSync(resolve(root, 'nexus-storage.js'), 'utf8');
+const backupUtilsSource = readFileSync(resolve(root, 'backup-restore-utils.js'), 'utf8');
+const queueSource = readFileSync(resolve(root, 'offline-sync-queue.js'), 'utf8');
 
 class MemoryStorage {
   constructor(entries = []) { this.values = new Map(entries.map(([key, value]) => [String(key), String(value)])); }
@@ -77,13 +79,14 @@ class FakeTransaction {
   constructor(db, stores, mode) {
     this.db = db;
     this.mode = mode;
+    this.storeNames=stores.slice();
     this.maps = new Map();
     for (const name of stores) {
       const original = db.stores.get(name);
       if (!original) throw new Error('Unknown object store: ' + name);
       // Stored rows are immutable: get/getAll return detached clones and put
       // clones incoming values. A shallow map copy preserves rollback semantics
-      // without cloning every historical entity on each 400-row write batch.
+      // without cloning every historical entity on each bounded entity-write batch.
       this.maps.set(name, mode === 'readwrite' ? new Map(original) : original);
     }
     this.pending = 0;
@@ -137,6 +140,9 @@ class FakeTransaction {
       }
       if (this.mode === 'readwrite') {
         for (const [name, map] of this.maps) this.db.stores.set(name, map);
+        if(typeof this.db.owner.onWriteTransactionComplete==='function'){
+          this.db.owner.onWriteTransactionComplete(this.storeNames.slice(),this);
+        }
       }
       this.finished = true;
       if (typeof this.oncomplete === 'function') this.oncomplete({ target: this });
@@ -160,7 +166,7 @@ class FakeDatabase {
 }
 
 class FakeIndexedDB {
-  constructor() { this.databases = new Map(); this.failNextWrite = false; this.rangeQueries=[]; this.sortedKeys=new WeakMap(); }
+  constructor() { this.databases = new Map(); this.failNextWrite = false; this.rangeQueries=[]; this.sortedKeys=new WeakMap(); this.onWriteTransactionComplete=null; }
   open(name, version) {
     const request = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
     queueMicrotask(() => {
@@ -192,6 +198,7 @@ function makeWindow(nativeStorage, indexedDB) {
     localStorage: nativeStorage,
     indexedDB,
     document: { getElementById: () => null },
+    navigator: { storage: { estimate: async () => ({ quota: 1000000, usage: 200000 }) } },
     console,
     setTimeout,
     crypto:webcrypto,
@@ -200,10 +207,44 @@ function makeWindow(nativeStorage, indexedDB) {
   };
 }
 
+let syncTestCallSequence=0;
 function loadApi(win) {
-  const context = { window: win, module: { exports: {} }, console, queueMicrotask };
+  const context = { window: win, module: { exports: {} }, console, queueMicrotask, crypto:webcrypto, TextEncoder };
   vm.runInNewContext(source, context, { filename: 'nexus-storage.js' });
-  return { api: context.module.exports, context };
+  const api=context.module.exports;
+  if(typeof api.syncWorkspaceEntities==='function'){
+    const originalSync=api.syncWorkspaceEntities;
+    api.syncWorkspaceEntities=async function(...args){
+      const sequence=++syncTestCallSequence;
+      const caller=new Error().stack.split('\\n').slice(2,4).join(' <- ');
+      const changeCount=Array.isArray(args[1])?args[1].length:(args[1]===null?'null':'other');
+      console.log('NEXUS_TEST_SYNC_CALL',sequence,'owner='+String(args[0]||''),'changes='+changeCount,
+        'replace='+String(args[2]?.replace===true),'caller='+caller);
+      try{
+        const result=await originalSync.apply(this,args);
+        console.log('NEXUS_TEST_SYNC_RESULT',sequence,'mode='+String(result?.mode||'none'),
+          'skipped='+String(result?.skipped===true));
+        return result;
+      }catch(error){
+        console.log('NEXUS_TEST_SYNC_ERROR',sequence,'code='+String(error?.code||'none'),
+          'reason='+String(error?.nexusEntityProjectionFailureReason||'none'));
+        throw error;
+      }
+    };
+  }
+  return { api, context };
+}
+
+function loadQueueStack(context){
+  context.module={exports:{}};
+  vm.runInNewContext(backupUtilsSource,context,{filename:'backup-restore-utils.js'});
+  const backupApi=context.module.exports;
+  if(!context.window.NexusBackupRestoreUtils)context.window.NexusBackupRestoreUtils=backupApi;
+  context.module={exports:{}};
+  vm.runInNewContext(queueSource,context,{filename:'offline-sync-queue.js'});
+  const queueApi=context.module.exports;
+  if(!context.window.NexusOfflineSyncQueue)context.window.NexusOfflineSyncQueue=queueApi;
+  return context.window.NexusOfflineSyncQueue;
 }
 
 const wait = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -497,12 +538,16 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
     'the first outbox page must return the oldest unacknowledged sequence');
   assert.deepEqual(secondOutboxPage.map(item=>item.sequence),[2],
     'the next outbox page must resume strictly after the supplied sequence cursor');
-  const boundedOutboxQueries=idb.rangeQueries.filter(query=>query.store==='outbox'&&query.count===1);
+  const boundedOutboxQueries=idb.rangeQueries.filter(query=>
+    query.store==='outbox'&&query.count===1&&String(query.lower||'').includes(':seq:'));
   assert.equal(boundedOutboxQueries.length,2,
     'both paged outbox reads must apply the row limit inside the IndexedDB request');
   assert.ok(boundedOutboxQueries[0].lower.endsWith(':seq:0000000000000001')&&
     boundedOutboxQueries[1].lower.endsWith(':seq:0000000000000002'),
     'paged outbox reads must use sequence-key ranges instead of scanning older owner records');
+  assert.ok(idb.rangeQueries.some(query=>
+    query.store==='outbox'&&query.count===1&&!String(query.lower||'').includes(':seq:')),
+    'normal projection replacement must issue a separate owner-bounded pending-outbox preflight');
   const outboxRows=idb.databases.get('nexus-workspace-v1').stores.get('outbox');
   const operationMarkerKey='workspace-entity-change:'+encodeURIComponent('entity-owner-a')+
     ':op:'+encodeURIComponent('entity-op-review-001');
@@ -603,14 +648,35 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
     /active account does not match/,
     'migration must reject a workspace owner different from the committed session');
 
-  // A failed replacement generation must never displace the currently readable
-  // generation. The first 400 rows commit, then the next batch is interrupted.
+  // A normal projection replacement must refuse to retire a pending Delta outbox.
+// This preflight is tested separately from the synthetic quota failure below: once
+// the operation is explicitly acknowledged, the generic batch-failure test can
+// exercise its intended IndexedDB write failure rather than being stopped earlier.
+const pendingBeforeBlockedReplacement=await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10);
+assert.equal(pendingBeforeBlockedReplacement.length,1);
+assert.equal(pendingBeforeBlockedReplacement[0].operationId,'entity-op-superseded-by-rebuild');
+await assert.rejects(loaded.api.migrateWorkspaceEntities('entity-owner-a',afterChanges.state,afterChanges.featureState,
+  {expectedRevision:loaded.api.getStatus().revision}),error=>{
+    assert.equal(error.code,'NEXUS_PENDING_OUTBOX_REQUIRES_RECOVERY',
+      'a non-recovery projection replacement must fail closed while owner-scoped Delta outbox rows remain pending');
+    assert.equal(error.nexusEntityProjectionFailureReason,'pending-outbox-requires-recovery');
+    return true;
+  },'a pending Delta outbox must not be silently discarded by a new projection generation');
+assert.deepEqual(await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10),pendingBeforeBlockedReplacement,
+  'a blocked replacement must retain the exact pending outbox rows');
+assert.equal(await loaded.api.acknowledgeWorkspaceEntityOutbox('entity-owner-a',staleGenerationOperation.lastSequence),
+  staleGenerationOperation.count,
+  'the fixture must explicitly acknowledge its synthetic operation before testing a normal projection rebuild');
+
+// A failed replacement generation must never displace the currently readable
+  // generation. The first 8,000 rows commit, then the next batch is interrupted.
   const expandedState={
     ...afterChanges.state,
-    topics:afterChanges.state.topics.concat(Array.from({length:400},(_,index)=>({
+    topics:afterChanges.state.topics.concat(Array.from({length:8200},(_,index)=>({
       id:'expanded-topic-'+index,subjectId:'subject-1',name:'Expanded topic '+index,reviewCount:0
     })))
   };
+  const outboxBeforeFailedMigration=await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10);
   const originalScheduler=loaded.context.window.setTimeout;
   let migrationYieldCount=0;
   let readableGenerationDuringBuild=null;
@@ -630,6 +696,25 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
         'a later IndexedDB batch failure must identify the bounded row-write stage');
       assert.equal(error.nexusEntityProjectionFailureReason,'indexeddb-write-failed',
         'row-write failures must expose a safe category, not raw IndexedDB details');
+      assert.equal(error.nexusEntityProjectionFailureStore,'workspaces',
+        'row-write failures must identify the affected IndexedDB object store');
+      assert.equal(error.nexusEntityProjectionFailureTransactionMode,'readwrite',
+        'row-write failures must identify the transaction mode');
+      assert.ok(['abort','error'].includes(error.nexusEntityProjectionFailureTransactionOutcome),
+        'row-write failures must identify the transaction outcome');
+      assert.equal(error.nexusEntityProjectionFailureBatchIndex,2,
+        'row-write failures must identify the failed bounded batch');
+      assert.ok(error.nexusEntityProjectionFailureBatchRowCount>0&&
+        error.nexusEntityProjectionFailureBatchRowCount<=8000,
+        'row-write failures must report only the bounded batch size');
+      assert.equal(error.nexusEntityProjectionFailureCommittedBatchCount,1);
+      assert.ok(error.nexusEntityProjectionFailureRowsGenerated>8000);
+      assert.equal(error.nexusEntityProjectionFailureQuotaEstimateAvailable,true);
+      assert.equal(error.nexusEntityProjectionFailureQuotaBytes,1000000);
+      assert.equal(error.nexusEntityProjectionFailureUsageBytes,200000);
+      assert.equal(error.nexusEntityProjectionFailureRemainingQuotaBytes,800000);
+      assert.equal(error.nexusEntityProjectionFailureActiveGenerationPreserved,true);
+      assert.equal(error.nexusEntityProjectionFailurePendingGenerationCleared,true);
       return true;
     },'a failed later batch must leave the previous entity generation active');
   loaded.context.window.setTimeout=originalScheduler;
@@ -646,28 +731,46 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(preservedGeneration.state.history.length,1);
   assert.equal(preservedGeneration.state.history[0].id,'review-2',
     'the previous generation must retain committed deletions after failed backfill');
+  const outboxAfterFailedMigration=await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10);
+  assert.equal(JSON.stringify(outboxAfterFailedMigration),JSON.stringify(outboxBeforeFailedMigration),
+    'a failed replacement must leave the prior generation outbox unchanged');
 
   const pruneQueryStart=idb.rangeQueries.length;
   const resumedMigration=await loaded.api.migrateWorkspaceEntities('entity-owner-a',expandedState,afterChanges.featureState,
-    {expectedRevision:loaded.api.getStatus().revision});
+    {expectedRevision:loaded.api.getStatus().revision,pruneDelayMs:0});
+  assert.equal(resumedMigration.pruneScheduled,true,
+    'publishing a replacement generation must schedule stale-generation cleanup outside the sync critical path');
+  const resumedPrune=await loaded.api.waitForWorkspaceEntityPrune('entity-owner-a',resumedMigration.generation);
+  assert.notEqual(resumedPrune.failed,true,
+    'background inactive-generation cleanup must finish without deleting the active generation');
   const pruneQueries=idb.rangeQueries.slice(pruneQueryStart).filter(query=>
     query.store==='workspaces'&&query.lower&&query.lower.startsWith('workspace-entity:entity-owner-a:'));
   assert.ok(pruneQueries.length>=2,
     'inactive entity-generation cleanup must continue through multiple bounded pages');
-  assert.ok(pruneQueries.every(query=>query.count===400),
-    'every inactive-generation cleanup page must cap materialized IndexedDB rows at 400');
-  assert.ok(resumedMigration.prunedRows>=400,
-    'a successful replacement must prune the interrupted hidden generation in bounded batches');
-  assert.ok(resumedMigration.prunedOutboxRows>=3,
-    'a successful replacement must prune superseded changes and their idempotency markers');
+  assert.ok(pruneQueries.every(query=>query.count===4000),
+    'every inactive-generation cleanup page must cap materialized IndexedDB rows at 4,000');
+  const resumedActivePrefix='workspace-entity:entity-owner-a:'+encodeURIComponent(resumedMigration.generation)+':';
+  assert.ok(pruneQueries.every(query=>query.upper<=resumedActivePrefix||
+    query.lower>=resumedActivePrefix+'\uffff'),
+    'inactive-generation cleanup must never scan the newly published active generation');
+  assert.ok(resumedPrune.scanned>=resumedPrune.removed,
+    'background cleanup must count at least every row that was removed');
+  assert.ok(resumedPrune.durationMs>=0&&resumedMigration.writeDurationMs>=0,
+    'projection write and background cleanup timings must be finite non-negative durations');
+  assert.ok(resumedMigration.batchCount>=2,
+    'the migration report must count its bounded 8,000-row write batches');
+  assert.ok(resumedPrune.removed>=400,
+    'a successful replacement must prune the interrupted hidden generation in bounded background batches');
+  assert.equal(resumedMigration.prunedOutboxRows,0,
+    'a projection replacement must never retire outbox rows; completed operations are removed only by explicit acknowledgement');
   assert.equal((await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10)).length,0,
     'a new active entity generation must never expose old-generation outbox changes');
   assert.notEqual(resumedMigration.generation,afterChanges.generation,
     'retrying an interrupted migration must publish a new generation only after all batches commit');
   const resumedWorkspace=await loaded.api.readWorkspaceEntities('entity-owner-a');
-  assert.equal(resumedWorkspace.state.topics.length,402,'the resumed generation must contain the complete topic collection');
-  assert.equal(resumedWorkspace.counts.topics,402,'the resumed manifest must contain exact collection counts');
-  assert.equal(resumedWorkspace.rowCount,412,'the resumed manifest must publish an exact total entity row count');
+  assert.equal(resumedWorkspace.state.topics.length,8202,'the resumed generation must contain the complete topic collection');
+  assert.equal(resumedWorkspace.counts.topics,8202,'the resumed manifest must contain exact collection counts');
+  assert.equal(resumedWorkspace.rowCount,8212,'the resumed manifest must publish an exact total entity row count');
 
   const duplicateIdState={
     ...resumedWorkspace.state,
@@ -683,7 +786,7 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
   const afterDuplicateIdFailure=await loaded.api.readWorkspaceEntities('entity-owner-a');
   assert.equal(afterDuplicateIdFailure.generation,resumedMigration.generation,
     'a duplicate-ID migration must leave the previous complete generation active');
-  assert.equal(afterDuplicateIdFailure.rowCount,412,
+  assert.equal(afterDuplicateIdFailure.rowCount,8212,
     'a failed replacement must preserve the prior generation row-count integrity metadata');
   const missingIdState={
     ...resumedWorkspace.state,
@@ -699,7 +802,7 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
   const afterMissingIdFailure=await loaded.api.readWorkspaceEntities('entity-owner-a');
   assert.equal(afterMissingIdFailure.generation,resumedMigration.generation,
     'a missing-ID migration must leave the previous complete generation active');
-  assert.equal(afterMissingIdFailure.rowCount,412,
+  assert.equal(afterMissingIdFailure.rowCount,8212,
     'a failed migration with a missing ID must preserve the previous generation row count');
 
   // Existing entity rows/outbox entries remain physically stored but must be
@@ -786,12 +889,27 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
     'tracker metadata-root updates must be applied with the delta');
   assert.equal(incrementallyRestored.featureState.settings.dailyMinutes,120,
     'Study Hub metadata-root updates must be applied with the delta');
-  assert.equal(incrementallyRestored.counts.topics,403,
+  assert.equal(incrementallyRestored.counts.topics,8203,
     'incremental appends must maintain exact collection counts');
   assert.equal(incrementallyRestored.counts.history,2,
     'incremental history inserts must maintain exact collection counts');
   assert.equal(incrementallyRestored.counts.papers,2,
     'incremental Study Hub inserts must maintain exact collection counts');
+
+  // This fixture has completed its assertions for the initial incremental
+  // operation. Clear only these synthetic local-only rows before testing the
+  // separate rapid-save snapshot-backfill race; pending-outbox preservation and
+  // recovery are covered by the dedicated guard and DLA-09 regressions above.
+  const initialIncrementalOutbox=await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10000);
+  const initialIncrementalThrough=initialIncrementalOutbox.reduce((maximum,row)=>
+    Math.max(maximum,Number(row&&row.sequence)||0),0);
+  if(initialIncrementalThrough>0){
+    assert.equal(await loaded.api.acknowledgeWorkspaceEntityOutbox('entity-owner-a',initialIncrementalThrough),
+      initialIncrementalOutbox.length,
+      'the rapid-save fixture must explicitly clear its completed synthetic incremental operation');
+  }
+  assert.equal((await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10000)).length,0,
+    'the rapid-save backfill race must begin without pending local operations');
 
   // A later compatibility snapshot can commit while an earlier entity task is
   // waiting on durability. Reject the older delta and rebuild from the latest
@@ -903,6 +1021,20 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(metadataOnlyRead.state.settings.theme,'dark',
     'metadata-only tracker settings must be reflected in the entity metadata root');
 
+  // Metadata-root updates are also real Delta operations. Their assertions
+  // are complete here; explicitly acknowledge this synthetic fixture group before
+  // exercising a separate full-snapshot revision-gap rebuild.
+  const metadataFixtureOutbox=await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10000);
+  const metadataFixtureThrough=metadataFixtureOutbox.reduce((maximum,row)=>
+    Math.max(maximum,Number(row&&row.sequence)||0),0);
+  if(metadataFixtureThrough>0){
+    assert.equal(await loaded.api.acknowledgeWorkspaceEntityOutbox('entity-owner-a',metadataFixtureThrough),
+      metadataFixtureOutbox.length,
+      'the metadata-only fixture must explicitly clear its tested synthetic operation');
+  }
+  assert.equal((await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10000)).length,0,
+    'the revision-gap backfill fixture must begin without pending metadata operations');
+
   // If multiple compatibility commits occur before the entity sync runs, the
   // latest delta alone is not a complete change set. Rebuild from the latest
   // snapshot instead of trying to append it to an older generation.
@@ -943,17 +1075,26 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
     revisionGapRead.featureState.papers.some(row=>row.id===gapPaper.id),
     'snapshot backfill must retain Study Hub records from every missed revision');
 
-  // A queued entity delta from the old projection must not be published after a
-  // newer compatibility snapshot commits but before its projection backfill runs.
-  const staleOutboxTopic={id:'topic-stale-entity-outbox',subjectId:'subject-1',name:'Superseded before projection sync'};
-  await loaded.api.writeWorkspaceEntityChanges('entity-owner-a',[
-    {collection:'topics',id:staleOutboxTopic.id,operation:'put',position:null,value:staleOutboxTopic}
-  ],{operationId:'stale-outbox-before-snapshot-replacement'});
-  const currentEntityOutbox=await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10);
-  assert.ok(currentEntityOutbox.some(row=>row.operationId==='stale-outbox-before-snapshot-replacement'),
-    'a current-generation entity delta must be readable before a newer snapshot is committed');
+  // The next page-close fixture isolates a missed entity sync with no pending
+  // operation group. The pending-outbox replacement guard is exercised above,
+  // where the exact owner-bound group is retained and checked after rejection.
 
-  // Simulate closing the page after its durable compatibility snapshots commit,
+  // The earlier incremental tests deliberately created local-only operations.
+// They are synthetic fixture data, so acknowledge them explicitly after their
+// preservation/merge assertions and before this independent missed-startup-sync
+// scenario. This avoids asking a normal projection rebuild to discard live outbox.
+const fixtureOutboxRows=await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10000);
+const fixtureOutboxThrough=fixtureOutboxRows.reduce((maximum,row)=>
+  Math.max(maximum,Number(row&&row.sequence)||0),0);
+if(fixtureOutboxThrough>0){
+  assert.equal(await loaded.api.acknowledgeWorkspaceEntityOutbox('entity-owner-a',fixtureOutboxThrough),
+    fixtureOutboxRows.length,
+    'the isolated fixture must explicitly clear its synthetic operations after their assertions');
+}
+assert.equal((await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10000)).length,0,
+  'the independent missed-sync fixture must begin without pending outbox operations');
+
+// Simulate closing the page after its durable compatibility snapshots commit,
   // but before syncWorkspaceEntities is called. On the next launch, an empty
   // startup delta must detect the version gap and rebuild from the snapshots.
   const missedSyncTopic={id:'topic-missed-entity-sync',subjectId:'subject-1',name:'Committed before page close'};
@@ -1054,7 +1195,7 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
     schema:3,
     streams:[{id:'projection-stream',name:'Commerce'}],
     subjects:[{id:'projection-subject',streamId:'projection-stream',name:'Accounting'}],
-    topics:Array.from({length:401},(_,index)=>({
+    topics:Array.from({length:8200},(_,index)=>({
       id:'projection-topic-'+index,subjectId:'projection-subject',name:'Projection topic '+index
     })),
     history:[],exams:[],settings:{theme:'dark'}
@@ -1081,7 +1222,7 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
     'a null change list with replace:true must perform a complete entity backfill');
   const firstWorkspace=await loaded.api.readWorkspaceEntities(owner);
   assert.ok(firstWorkspace,'the null-triggered backfill must publish a readable generation');
-  assert.equal(firstWorkspace.state.topics.length,401);
+  assert.equal(firstWorkspace.state.topics.length,8200);
   assert.equal(firstWorkspace.featureState.journal.length,1);
   assert.equal((await loaded.api.readWorkspaceEntityOutbox(owner,0,20)).length,0,
     'a snapshot projection rebuild must not manufacture incremental outbox operations');
@@ -1116,7 +1257,7 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
   assert.ok(rebuiltWorkspace,'the replacement generation must remain readable after the unrelated write');
   assert.notEqual(rebuiltWorkspace.generation,firstWorkspace.generation,
     'replace:true must publish a new complete generation rather than silently keeping the old one');
-  assert.equal(rebuiltWorkspace.state.topics.length,401);
+  assert.equal(rebuiltWorkspace.state.topics.length,8200);
   assert.equal(rebuiltWorkspace.featureState.journal[0].id,'projection-journal');
   assert.equal((await loaded.api.readWorkspaceEntityOutbox(owner,0,20)).length,0);
 
@@ -1125,11 +1266,27 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
   // later retry to build from the newer committed compatibility snapshot.
   const manifestKey='workspace-entities:'+encodeURIComponent(owner);
   const metaStore=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta');
+  const markerKey=loaded.api.getWorkspaceEntityRevisionKey(owner);
+  const raceBaseTracker={
+    ...trackerState,
+    topics:trackerState.topics.concat(Array.from({length:1800},(_,index)=>({
+      id:'projection-race-base-topic-'+index,subjectId:'projection-subject',
+      name:'Projection race base topic '+index
+    })))
+  };
+  await loaded.api.commitLocalStorageEntries([
+    {key:'recall.study.tracker.v1',value:JSON.stringify(raceBaseTracker)},
+    {key:'recall.study.features.v1',value:featureJson},
+    {key:markerKey,value:'projection-race-base'}
+  ]);
+  await loaded.api.flush();
+  const raceBaseBuild=await loaded.api.syncWorkspaceEntities(owner,null,{replace:true});
+  assert.equal(raceBaseBuild.mode,'snapshot-backfill',
+    'the multi-batch race fixture must start from a valid active projection');
   const activeBeforeRace=metaStore.get(manifestKey);
   const changedTopic={id:'projection-topic-added-during-rebuild',
     subjectId:'projection-subject',name:'Committed during projection rebuild'};
-  const changedTracker={...trackerState,topics:[...trackerState.topics,changedTopic]};
-  const markerKey=loaded.api.getWorkspaceEntityRevisionKey(owner);
+  const changedTracker={...raceBaseTracker,topics:[...raceBaseTracker.topics,changedTopic]};
   let workspaceChangeCommitted=false;
   const schedulerBeforeWorkspaceRace=loaded.context.window.setTimeout;
   loaded.context.window.setTimeout=(callback,delay)=>{
@@ -1175,7 +1332,7 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
     'a retry must rebuild from the latest committed compatibility snapshot');
   const finalWorkspace=await loaded.api.readWorkspaceEntities(owner);
   assert.ok(finalWorkspace,'the retry must publish a verified entity generation');
-  assert.equal(finalWorkspace.state.topics.length,402);
+  assert.equal(finalWorkspace.state.topics.length,10001);
   assert.equal(finalWorkspace.state.topics.at(-1).id,changedTopic.id);
 }
 
@@ -1346,6 +1503,34 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(initial.state.topics[0].name,'Original title');
   const originalWorkspace=await first.api.getWorkspace(owner);
   const workspaceRevision=originalWorkspace.workspaceRevision;
+  assert.equal(await first.api.isWorkspaceSnapshotCurrent(owner,
+    JSON.stringify(originalWorkspace.state),JSON.stringify(originalWorkspace.featureState)),true,
+    'an exact target-owner compatibility snapshot must be recognized without parsing it');
+  assert.equal(await first.api.isWorkspaceSnapshotCurrent(owner,
+    JSON.stringify({...originalWorkspace.state,settings:{theme:'changed'}}),
+    JSON.stringify(originalWorkspace.featureState)),false,
+    'a changed target-owner snapshot must not suppress its workspace revision marker');
+  const initialReadiness=await first.api.getWorkspaceEntityProjectionReadiness(owner);
+  assert.equal(initialReadiness.ready,true,
+    'a complete owner-matched projection at the durable workspace revision must be reusable');
+  assert.equal(initialReadiness.ownerId,owner);
+  assert.equal(initialReadiness.generation,initial.generation,
+    'readiness must identify the already-published generation without rebuilding it');
+  assert.equal(initialReadiness.workspaceRevision,workspaceRevision);
+
+  // A stale manifest must fail closed, and restoring its exact revision must make
+  // the same active generation reusable again without scanning/materializing rows.
+  const manifestStore=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta');
+  const manifestKey='workspace-entities:'+encodeURIComponent(owner);
+  const savedManifest=clone(manifestStore.get(manifestKey));
+  manifestStore.set(manifestKey,{...savedManifest,sourceWorkspaceRevision:workspaceRevision+1});
+  const staleReadiness=await first.api.getWorkspaceEntityProjectionReadiness(owner);
+  assert.equal(staleReadiness.ready,false,
+    'a projection whose source revision differs from the durable workspace must never be reused');
+  assert.equal(staleReadiness.reason,'stale-workspace-revision');
+  manifestStore.set(manifestKey,savedManifest);
+  assert.equal((await first.api.getWorkspaceEntityProjectionReadiness(owner)).ready,true,
+    'the unchanged active generation must remain reusable after its valid manifest is restored');
 
   await first.api.writeWorkspaceEntityChanges(owner,[{
     collection:'topics',id:'hydrate-topic',operation:'put',position:0,
@@ -1372,6 +1557,99 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(afterFirst.state.topics[0].name,'Entity-authoritative title');
   assert.equal((await first.api.getWorkspace(owner)).workspaceRevision,workspaceRevision,
     'metadata and entity projection writes must not fake a compatibility record revision');
+
+  // The entity-authoritative topic and metadata edits above are synthetic
+  // fixture operations. Their projection assertions are complete; acknowledge
+  // them explicitly before testing an unrelated cancelled full-generation rebuild.
+  const hydrationFixtureOutbox=await first.api.readWorkspaceEntityOutbox(owner,0,10000);
+  assert.ok(hydrationFixtureOutbox.length>0,
+    'the hydration fixture must have exercised a real pending outbox before cleanup');
+  const hydrationFixtureThrough=hydrationFixtureOutbox.reduce((maximum,row)=>
+    Math.max(maximum,Number(row&&row.sequence)||0),0);
+  assert.ok(hydrationFixtureThrough>0);
+  assert.equal(await first.api.acknowledgeWorkspaceEntityOutbox(owner,hydrationFixtureThrough),
+    hydrationFixtureOutbox.length,
+    'the completed hydration fixture operations must be explicitly acknowledged before replacement testing');
+  assert.equal((await first.api.readWorkspaceEntityOutbox(owner,0,10000)).length,0,
+    'the cancelled-rebuild fixture must begin without unrelated pending operations');
+
+  // Aborting a large replacement after its first IndexedDB batch must leave the
+  // previously published generation selected and usable.
+  const generationBeforeAbort=afterFirst.generation;
+  const replacementState={...afterFirst.state,topics:Array.from({length:8200},(_,index)=>({
+    id:'cancel-rebuild-'+index,name:'Cancelled rebuild '+index,subjectId:'hydrate-subject'
+  }))};
+  const controller=new AbortController(),nativeYield=first.context.window.setTimeout;
+  let projectionYields=0;
+  first.context.window.setTimeout=(callback,...args)=>nativeYield(()=>{
+    projectionYields++;
+    if(projectionYields===1)controller.abort(new Error('projection rebuild cancelled'));
+    callback();
+  },...args);
+  try{
+    await assert.rejects(
+      first.api.migrateWorkspaceEntities(owner,replacementState,afterFirst.featureState,{
+        expectedRevision:first.api.getStatus().revision,signal:controller.signal
+      }),
+      /projection rebuild cancelled/,
+      'an aborted projection replacement must report cancellation'
+    );
+  }finally{
+    first.context.window.setTimeout=nativeYield;
+  }
+  assert.ok(projectionYields>=1,'the replacement must reach a cooperative batch yield before cancellation');
+  const afterAbort=await first.api.readWorkspaceEntities(owner);
+  assert.equal(afterAbort.generation,generationBeforeAbort,
+    'an interrupted projection candidate must never replace the previously active generation');
+  assert.equal(afterAbort.state.topics[0].name,'Entity-authoritative title',
+    'the previously published generation must remain readable after cancellation');
+  assert.equal((await first.api.getWorkspaceEntityProjectionReadiness(owner)).ready,true,
+    'a cancelled replacement must leave the old current projection reusable');
+
+  // Reproduce the precise race from the cold-restore failure: IndexedDB completes
+  // a row batch, then the session is cancelled before migrateWorkspaceEntities
+  // resumes after await. This must be reported as cancellation, never IDB failure.
+  const postCommitController=new AbortController();
+  let postCommitAbortObserved=false;
+  const previousWriteCommitHook=idb.onWriteTransactionComplete;
+  idb.onWriteTransactionComplete=storeNames=>{
+    if(!postCommitAbortObserved&&Array.isArray(storeNames)&&
+       storeNames.length===1&&storeNames[0]==='workspaces'){
+      postCommitAbortObserved=true;
+      postCommitController.abort(new Error('projection rebuild cancelled after committed batch'));
+    }
+  };
+  try{
+    await assert.rejects(
+      first.api.migrateWorkspaceEntities(owner,replacementState,afterFirst.featureState,{
+        expectedRevision:first.api.getStatus().revision,signal:postCommitController.signal
+      }),
+      error=>{
+        assert.equal(error.code,'NEXUS_SYNC_CANCELLED',
+          'an abort after a committed IndexedDB batch must retain its cancellation code');
+        assert.equal(error.nexusEntityProjectionFailureStage,'generate-rows',
+          'a committed batch followed by cancellation must advance beyond the row-write stage');
+        assert.equal(error.nexusEntityProjectionFailureReason,'cancelled',
+          'post-commit cancellation must not be classified as an IndexedDB write failure');
+        assert.notEqual(error.nexusEntityProjectionFailureReason,'indexeddb-write-failed');
+        assert.equal(error.nexusEntityProjectionFailureStore,null,
+          'cancellation must not carry a synthetic failed-transaction store attribution');
+        return true;
+      },
+      'post-commit cancellation must remain distinguishable from a failed IndexedDB transaction'
+    );
+  }finally{
+    idb.onWriteTransactionComplete=previousWriteCommitHook;
+  }
+  assert.equal(postCommitAbortObserved,true,
+    'the regression must cancel from the successful IndexedDB transaction-complete callback');
+  const afterPostCommitAbort=await first.api.readWorkspaceEntities(owner);
+  assert.equal(afterPostCommitAbort.generation,generationBeforeAbort,
+    'post-commit cancellation must retain the previously active complete generation');
+  assert.equal(afterPostCommitAbort.state.topics[0].name,'Entity-authoritative title',
+    'the previous generation must remain readable after post-commit cancellation');
+  assert.equal((await first.api.getWorkspaceEntityProjectionReadiness(owner)).ready,true,
+    'post-commit cancellation must leave the previous projection ready');
 
   // Simulate a fresh page context. Its first IndexedDB snapshot is older than the
   // entity projection; startup must hydrate the newer entity state before modules read it.
@@ -1430,15 +1708,45 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
   large.context.window.setTimeout=(callback,delay)=>originalScheduler(()=>{
     cooperativeBatches++;callback();
   },delay);
+  const largePruneQueryStart=idb.rangeQueries.length;
   const migration=await large.api.migrateWorkspaceEntities('large-workspace-owner',largeState,largeFeatures,
-    {expectedRevision:large.api.getStatus().revision});
+    {expectedRevision:large.api.getStatus().revision,pruneDelayMs:0});
+  assert.equal(migration.pruneScheduled,true,
+    'large projection publication must defer inactive-generation cleanup from the sync critical path');
+  const largePruneResult=await large.api.waitForWorkspaceEntityPrune('large-workspace-owner',migration.generation);
+  assert.notEqual(largePruneResult.failed,true,
+    'first-time background cleanup must finish without touching the published generation');
+  const largeActivePrefix='workspace-entity:large-workspace-owner:'+encodeURIComponent(migration.generation)+':';
+  const largePruneQueries=idb.rangeQueries.slice(largePruneQueryStart).filter(query=>
+    query.store==='workspaces'&&query.lower&&query.lower.startsWith('workspace-entity:large-workspace-owner:'));
+  assert.ok(largePruneQueries.length>=2,
+    'first-time cleanup must inspect both bounded stale-generation key ranges');
+  assert.ok(largePruneQueries.every(query=>query.upper<=largeActivePrefix||
+    query.lower>=largeActivePrefix+'\uffff'),
+    'first-time cleanup ranges must exclude every row in the active generation');
   large.context.window.setTimeout=originalScheduler;
   assert.equal(migration.counts.topics,totalTopics,'large migration must preserve every topic');
   assert.equal(migration.counts.history,totalHistory,'large migration must preserve every review-history row');
   assert.equal(migration.counts.studyLogs,totalStudyLogs,'large migration must preserve every study log');
   assert.equal(migration.rowCount,149148,'large manifest must publish exact metadata-plus-record row count');
-  assert.ok(cooperativeBatches>=Math.ceil(migration.rowCount/400)-1,
-    'large migration must yield after each bounded 400-row batch');
+  assert.ok(Number.isSafeInteger(migration.transactionWaitDurationMs)&&migration.transactionWaitDurationMs>=0,
+    'large projection rebuild must expose cumulative IndexedDB transaction wait time');
+  assert.ok(Number.isSafeInteger(migration.transactionCount)&&migration.transactionCount>0,
+    'large projection rebuild must expose the number of measured IndexedDB transactions');
+  assert.ok(Number.isSafeInteger(migration.keyRangeWaitDurationMs)&&migration.keyRangeWaitDurationMs>=0,
+    'large projection cleanup must expose bounded key-range request wait time');
+  assert.ok(Number.isSafeInteger(migration.rowGenerationDurationMs)&&migration.rowGenerationDurationMs>=0,
+    'large projection rebuild must expose attributable row-generation time');
+  assert.equal(migration.serializationDurationMs,null,
+    'the browser-managed IndexedDB structured-clone serialization cost must not be misreported as an explicit JSON serialization phase');
+  assert.equal(migration.serializationMode,'indexeddb-structured-clone-in-write-transaction',
+    'projection diagnostics must state that structured-clone cost is included in IndexedDB write transactions');
+  assert.ok(cooperativeBatches>=Math.ceil(migration.rowCount/8000)-1,
+    'large migration must yield after each bounded 8,000-row write batch');
+  assert.equal(migration.pruneRowsScanned,0,
+    'first-time projection cleanup must not scan the generation it just published');
+  assert.equal(migration.prunedRows,0,
+    'first-time projection cleanup must leave its complete active generation untouched');
   const hydrationQueryStart=idb.rangeQueries.length;
   const restored=await large.api.readWorkspaceEntities('large-workspace-owner');
   const hydrationQueries=idb.rangeQueries.slice(hydrationQueryStart)
@@ -1765,17 +2073,132 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
       value:{id:'apply-local-pending',subjectId:'apply-subject',name:'Local pending'}}
   ],{operationId:'local-operation-pending'});
   assert.equal(local.count,1);
-  const blocked=await loaded.api.applyWorkspaceEntityDeltaGroup(owner,{
+  const disjoint=await loaded.api.applyWorkspaceEntityDeltaGroup(owner,{
     revision:3,operation_id:'remote-operation-three',
     changes:[{collection:'topics',id:'apply-topic-late',operation:'put',position:0,
       value:{id:'apply-topic-late',subjectId:'apply-subject',name:'Late remote topic'}}]
   },2,3);
+  assert.equal(disjoint.ok,true,
+    'a verified remote change to a different entity must merge without forcing full snapshot recovery');
+  assert.equal(disjoint.cursor.publishRevision,3);
+  assert.equal(disjoint.cursor.acknowledgedSequence,0,
+    'applying a disjoint remote edit must not acknowledge the independent local outbox');
+  assert.ok(disjoint.workspace.state.topics.some(row=>row.id==='apply-local-pending'),
+    'the local pending entity value must remain present after disjoint remote application');
+  assert.ok(disjoint.workspace.state.topics.some(row=>row.id==='apply-topic-late'),
+    'the non-overlapping remote entity must be applied in the same projection');
+  const remainingLocalOutbox=await loaded.api.readWorkspaceEntityOutboxGroups(owner,0,1000,4096);
+  assert.equal(remainingLocalOutbox.groups.length,1,
+    'the original local outbox operation must remain durable for publication after remote apply');
+  assert.equal(remainingLocalOutbox.groups[0].operationId,'local-operation-pending');
+
+  // A stale generation with a pending local outbox must be routed through the
+  // full owner/revision/manifest-fenced recovery path. Metadata-only repair would
+  // bypass the remote read-back proof required before acknowledging local work.
+  const deltaCursorKey='workspace-entity-delta-cursor:'+encodeURIComponent(owner);
+  const migrationMeta=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta');
+  const originalCursor=clone(migrationMeta.get(deltaCursorKey));
+  assert.ok(originalCursor,'the cursor-generation recovery fixture must have a durable cursor');
+  loaded.context.window.localStorage.setItem('nexus.syncdiag.session.v1','[]');
+  assert.equal(loaded.context.window.localStorage.getItem('nexus.syncdiag.session.v1'),'[]',
+    'session diagnostics must remain readable without entering the workspace persistence queue');
+  migrationMeta.set(deltaCursorKey,{...originalCursor,generation:'dla09-stale-generation'});
+  const staleGenerationRead=await loaded.api.readWorkspaceEntityDeltaCursor(owner);
+  assert.equal(staleGenerationRead.ok,false);
+  assert.equal(staleGenerationRead.reason,'local_delta_cursor_mismatch',
+    'a stale generation must be reported rather than silently accepted');
+  const recoveryState=await loaded.api.readWorkspaceEntityDeltaRecoveryState(owner);
+  assert.equal(recoveryState.ok,true,
+    'read-only recovery may inspect pending outbox rows only after active owner, manifest, generation and revision integrity are verified');
+  assert.equal(recoveryState.generationMismatch,true,
+    'the recovery reader must report, not silently accept, the stale cursor generation');
+  assert.equal(recoveryState.cursor.generation,'dla09-stale-generation');
+  assert.ok(recoveryState.activeGeneration);
+  assert.equal(recoveryState.outbox.groups.length,1,
+    'the recovery reader must preserve the exact unacknowledged operation while the cursor generation is stale');
+  assert.equal(recoveryState.outbox.groups[0].operationId,'local-operation-pending');
+  assert.equal(recoveryState.outbox.hasMore,false);
+  const generationRepair=await loaded.api.repairWorkspaceEntityDeltaCursorGeneration(owner,{
+    snapshotUpdatedAt:'verified-remote-snapshot-2026-11-14',
+    headRevision:3,
+    compactedThroughRevision:0
+  });
+  assert.equal(generationRepair.ok,false,
+    'a generation mismatch with a pending local outbox must not be repaired without full remote snapshot reconciliation');
+  assert.equal(generationRepair.reason,'cursor_repair_outbox_pending');
+  const cursorAfterRefusedRepair=await loaded.api.readWorkspaceEntityDeltaCursor(owner);
+  assert.equal(cursorAfterRefusedRepair.ok,false,
+    'refusing metadata-only repair must leave the stale cursor visible to the recovery coordinator');
+  assert.equal(cursorAfterRefusedRepair.reason,'local_delta_cursor_mismatch');
+  const outboxAfterRefusedRepair=await loaded.api.readWorkspaceEntityOutboxGroups(
+    owner,Number(originalCursor.acknowledgedSequence),1000,4096);
+  assert.equal(outboxAfterRefusedRepair.groups.length,1,
+    'refusing cursor repair must preserve the exact unacknowledged local operation');
+  assert.equal(outboxAfterRefusedRepair.groups[0].operationId,'local-operation-pending');
+  const wrongBaselineRepair=await loaded.api.repairWorkspaceEntityDeltaCursorGeneration(owner,{
+    snapshotUpdatedAt:'wrong-snapshot-baseline',
+    headRevision:3,
+    compactedThroughRevision:0
+  });
+  assert.equal(wrongBaselineRepair.ok,false,
+    'a cursor repair must reject a remote snapshot baseline mismatch');
+  // Fake IndexedDB commits replace the store Map, so reacquire it after the
+  // repair attempts before injecting a second, structurally invalid cursor.
+  const migrationMetaAfterRepair=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta');
+  const staleStoredCursor=clone(migrationMetaAfterRepair.get(deltaCursorKey));
+  migrationMetaAfterRepair.set(deltaCursorKey,{...staleStoredCursor,protocolVersion:2});
+  const invalidCursorRepair=await loaded.api.repairWorkspaceEntityDeltaCursorGeneration(owner,{
+    snapshotUpdatedAt:'verified-remote-snapshot-2026-11-14',
+    headRevision:3,
+    compactedThroughRevision:0
+  });
+  assert.equal(invalidCursorRepair.ok,false,
+    'a cursor with structural corruption beyond its generation must not be repaired');
+  const migrationMetaAfterInvalidRepair=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta');
+  migrationMetaAfterInvalidRepair.set(deltaCursorKey,originalCursor);
+
+  const blocked=await loaded.api.applyWorkspaceEntityDeltaGroup(owner,{
+    revision:4,operation_id:'remote-operation-four',
+    changes:[{collection:'topics',id:'apply-local-pending',operation:'put',position:0,
+      value:{id:'apply-local-pending',subjectId:'apply-subject',name:'Conflicting remote value'}}]
+  },3,4);
   assert.equal(blocked.ok,false);
   assert.equal(blocked.reason,'local_outbox_pending',
-    'remote apply must pause rather than overwrite unacknowledged local entity operations');
+    'a remote update to the exact locally edited entity must still stop for three-way recovery');
   const unchanged=await loaded.api.readWorkspaceEntityDeltaCursor(owner);
-  assert.equal(unchanged.cursor.publishRevision,2,
-    'a blocked remote group must not advance the durable inbound cursor');
+  assert.equal(unchanged.cursor.publishRevision,3,
+    'an overlapping remote group must not advance the durable inbound cursor');
+  const preserved=await loaded.api.readWorkspaceEntities(owner);
+  assert.equal(preserved.state.topics.find(row=>row.id==='apply-local-pending').name,'Local pending',
+    'an overlapping remote edit must never overwrite the local pending entity value');
+}
+{
+  const owner='entity-delta-generation-repair-empty-owner';
+  const state={schema:3,streams:[],subjects:[],topics:[],history:[],exams:[],settings:{}};
+  const features={version:1,journal:[],papers:[],goals:[],studyLogs:[]};
+  const native=new MemoryStorage([
+    ['recall.study.tracker.v1',JSON.stringify(state)],
+    ['recall.study.features.v1',JSON.stringify(features)],
+    ['nexus.cloud.last-user-id',owner]
+  ]);
+  const idb=new FakeIndexedDB(),loaded=loadApi(makeWindow(native,idb));
+  assert.equal(await loaded.api.bootstrap(),true);
+  await loaded.api.migrateWorkspaceEntities(owner,state,features,
+    {expectedRevision:loaded.api.getStatus().revision});
+  await loaded.api.initializeWorkspaceEntityDeltaCursor(owner,0,'empty-repair-baseline',true);
+  const key='workspace-entity-delta-cursor:'+encodeURIComponent(owner);
+  const meta=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta');
+  const cursor=clone(meta.get(key));
+  meta.set(key,{...cursor,generation:'dla09-empty-stale-generation'});
+  const repair=await loaded.api.repairWorkspaceEntityDeltaCursorGeneration(owner,{
+    snapshotUpdatedAt:'empty-repair-baseline',headRevision:0,compactedThroughRevision:0
+  });
+  assert.equal(repair.ok,true,
+    'a generation-only mismatch may be repaired when the verified active projection has no pending outbox');
+  assert.equal(repair.repaired,true);
+  assert.equal(repair.cursor.generation,repair.generation);
+  const outbox=await loaded.api.readWorkspaceEntityOutboxGroups(owner,0,1000,4096);
+  assert.equal(outbox.groups.length,0);
 }
 {
   const owner='entity-delta-apply-rollback-owner';
@@ -1965,6 +2388,11 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(replay.ok,true);
   assert.equal(replay.alreadyCommitted,true,
     'a retry after local commit must confirm the completion receipt without applying a second transaction');
+  await assert.rejects(
+    ()=>publishedRestarted.api.commitWorkspaceEntityRecovery(owner,intentId,entries,'d'.repeat(64)),
+    /recovery_intent_id_reused/,
+    'a completion receipt must not authorize the same intent ID with a different candidate digest'
+  );
 
   const secondIntent=await publishedRestarted.api.beginWorkspaceEntityRecovery(owner,{
     intentId:'nexus-recovery-delete-pending-test',candidateDigest:'b'.repeat(64),
@@ -2003,6 +2431,668 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
     'account cleanup must remove the selected account operation outbox');
   assert.equal(publishedRestarted.api.getStatus().entityRecoveryLocked,false,
     'successful owner cleanup must release the in-memory recovery lock');
+}
+
+// A recovery candidate identical to the durable workspace must reuse its
+// already-verified active entity generation instead of staging a duplicate
+// 149k-row replacement generation.
+{
+  const owner='entity-recovery-active-generation-reuse-owner';
+  const state={
+    schema:3,
+    streams:[{id:'reuse-stream',name:'Commerce'}],
+    subjects:[{id:'reuse-subject',streamId:'reuse-stream',name:'Accounting'}],
+    topics:[{id:'reuse-topic',subjectId:'reuse-subject',name:'Verified topic'}],
+    history:[{id:'reuse-review',topicId:'reuse-topic',rating:4}],
+    exams:[],settings:{theme:'dark'}
+  };
+  const features={version:1,journal:[{id:'reuse-journal',text:'Verified note'}],
+    papers:[],goals:[],studyLogs:[],selectedTopicIds:[]};
+  const native=new MemoryStorage([
+    ['recall.study.tracker.v1',JSON.stringify(state)],
+    ['recall.study.features.v1',JSON.stringify(features)],
+    ['nexus.cloud.last-user-id',owner]
+  ]);
+  const idb=new FakeIndexedDB(),loaded=loadApi(makeWindow(native,idb));
+  assert.equal(await loaded.api.bootstrap(),true);
+  const migration=await loaded.api.migrateWorkspaceEntities(owner,state,features,
+    {expectedRevision:loaded.api.getStatus().revision});
+  const originalGeneration=migration.generation;
+  await loaded.api.initializeWorkspaceEntityDeltaCursor(owner,0,'reuse-baseline-stamp',true);
+  const intentId='nexus-recovery-active-generation-reuse';
+  const digest='c'.repeat(64);
+  const begun=await loaded.api.beginWorkspaceEntityRecovery(owner,{
+    intentId,candidateDigest:digest,baseUpdatedAt:'reuse-baseline-stamp',
+    expectedHeadRevision:2,snapshotRevision:2,conflicts:[],payloadMetadata:{schema:4}
+  });
+  assert.equal(begun.ok,true);
+
+  const changedState={...state,topics:[{...state.topics[0],name:'Not the durable candidate'}]};
+  const rejected=await loaded.api.stageWorkspaceEntityRecoveryFromActive(
+    owner,intentId,digest,JSON.stringify(changedState),JSON.stringify(features)
+  );
+  assert.equal(rejected.ok,false,
+    'active-generation reuse must reject a candidate that differs from the exact durable compatibility snapshot');
+  assert.equal((await loaded.api.readWorkspaceEntityRecovery(owner)).intent.phase,'prepared',
+    'a rejected reuse attempt must leave the recovery intent prepared and retryable');
+
+  const workspaceRows=idb.databases.get('nexus-workspace-v1').stores.get('workspaces');
+  const rowCountBefore=workspaceRows.size;
+  const reorderedState={
+    schema:3,
+    settings:{theme:'dark'},
+    history:[{rating:4,id:'reuse-review',topicId:'reuse-topic'}],
+    topics:[{name:'Verified topic',subjectId:'reuse-subject',id:'reuse-topic'}],
+    subjects:[{name:'Accounting',id:'reuse-subject',streamId:'reuse-stream'}],
+    streams:[{name:'Commerce',id:'reuse-stream'}],
+    exams:[]
+  };
+  const reorderedFeatures={
+    selectedTopicIds:[],studyLogs:[],goals:[],papers:[],
+    journal:[{text:'Verified note',id:'reuse-journal'}],version:1
+  };
+  const reused=await loaded.api.stageWorkspaceEntityRecoveryFromActive(
+    owner,intentId,digest,JSON.stringify(reorderedState),JSON.stringify(reorderedFeatures)
+  );
+  assert.equal(reused.ok,true,
+    'an exact owner/revision/root-matched active generation should be staged for recovery reuse');
+  assert.equal(reused.reusedActiveGeneration,true);
+  assert.equal(reused.generation,originalGeneration,
+    'recovery reuse must keep the previously published generation ID');
+  assert.equal(workspaceRows.size,rowCountBefore,
+    'recovery reuse must not write a duplicate set of entity rows');
+  const manifest=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta')
+    .get('workspace-entities:'+encodeURIComponent(owner));
+  assert.equal(manifest.activeGeneration,originalGeneration);
+  assert.equal(manifest.pendingGeneration,originalGeneration,
+    'the pending recovery pointer may reference the active generation only after exact snapshot and root checks');
+  const pending=await loaded.api.readWorkspaceEntities(owner,{pending:true,recoveryIntentId:intentId});
+  assert.equal(pending.pending,true);
+  assert.equal(pending.generation,originalGeneration);
+  assert.equal(pending.state.topics[0].name,'Verified topic');
+
+  const publication={verified:true,updated_at:'reuse-verified-snapshot',
+    snapshotRevision:2,headRevision:2,compactedThroughRevision:2,storageMode:'jsonb'};
+  const marked=await loaded.api.markWorkspaceEntityRecoveryPublished(owner,intentId,publication);
+  assert.equal(marked.ok,true);
+  const entries=[
+    {key:'recall.study.tracker.v1',value:JSON.stringify(state)},
+    {key:'recall.study.features.v1',value:JSON.stringify(features)},
+    {key:'nexus.test.recovery.queue',value:JSON.stringify({pending:{}})},
+    {key:'nexus.test.recovery.base',value:JSON.stringify({[owner]:{state,featureState:features,serverVersion:publication.updated_at}})},
+    {key:'nexus.test.recovery.stamp',value:JSON.stringify({[owner]:publication.updated_at})},
+    {key:'nexus.test.recovery.conflicts',value:JSON.stringify({[owner]:[]})}
+  ];
+  const committed=await loaded.api.commitWorkspaceEntityRecovery(owner,intentId,entries,digest);
+  assert.equal(committed.ok,true,
+    'a verified recovery may atomically commit against the reused active generation');
+  assert.equal(committed.generation,originalGeneration);
+  const active=await loaded.api.readWorkspaceEntities(owner);
+  assert.equal(active.generation,originalGeneration);
+  assert.equal(active.state.topics[0].name,'Verified topic');
+  const cursor=await loaded.api.readWorkspaceEntityDeltaCursor(owner);
+  assert.equal(cursor.ok,true);
+  assert.equal(cursor.cursor.generation,originalGeneration);
+  assert.equal(cursor.cursor.publishRevision,2);
+  assert.equal(cursor.cursor.requiresPull,false);
+  assert.equal(await loaded.api.readWorkspaceEntityRecovery(owner),null);
+}
+
+// A published snapshot must not clear an unacknowledged Delta outbox unless the
+// exact local outbox content was included in and proven by that remote snapshot.
+{
+  const owner='entity-delta-recovery-pending-outbox-owner';
+  const state={schema:3,streams:[{id:'outbox-recovery-stream',name:'Commerce'}],
+    subjects:[{id:'outbox-recovery-subject',streamId:'outbox-recovery-stream',name:'Accounting'}],
+    topics:[{id:'outbox-recovery-topic',subjectId:'outbox-recovery-subject',name:'Remote baseline'}],
+    history:[],exams:[],settings:{}};
+  const features={version:1,journal:[],papers:[],goals:[],studyLogs:[]};
+  const native=new MemoryStorage([
+    ['recall.study.tracker.v1',JSON.stringify(state)],
+    ['recall.study.features.v1',JSON.stringify(features)],
+    ['nexus.cloud.last-user-id',owner]
+  ]);
+  const idb=new FakeIndexedDB(),loaded=loadApi(makeWindow(native,idb));
+  assert.equal(await loaded.api.bootstrap(),true);
+  await loaded.api.migrateWorkspaceEntities(owner,state,features,
+    {expectedRevision:loaded.api.getStatus().revision});
+  const cursor=await loaded.api.initializeWorkspaceEntityDeltaCursor(owner,0,'outbox-recovery-baseline',true);
+  assert.equal(cursor.ok,true);
+  const pending=await loaded.api.writeWorkspaceEntityChanges(owner,[
+    {collection:'topics',id:'outbox-recovery-topic',operation:'put',position:0,
+      value:{id:'outbox-recovery-topic',subjectId:'outbox-recovery-subject',name:'PARKED LOCAL EDIT'}}
+  ],{operationId:'parked-edit-operation'});
+  assert.equal(pending.count,1);
+  const active=await loaded.api.readWorkspaceEntities(owner);
+  assert.equal(active.state.topics[0].name,'PARKED LOCAL EDIT');
+  const intentId='nexus-recovery-pending-outbox-guard';
+  const digest='e'.repeat(64);
+  const begun=await loaded.api.beginWorkspaceEntityRecovery(owner,{
+    intentId,candidateDigest:digest,baseUpdatedAt:'outbox-recovery-baseline',
+    expectedHeadRevision:0,snapshotRevision:0,conflicts:[],payloadMetadata:{schema:4}
+  });
+  assert.equal(begun.ok,true);
+  const staged=await loaded.api.migrateWorkspaceEntities(owner,active.state,active.featureState,{
+    expectedRevision:loaded.api.getStatus().revision,
+    deferActivation:true,recoveryIntentId:intentId,recoveryCandidateDigest:digest
+  });
+  assert.equal(staged.staged,true);
+  const publication={verified:true,updated_at:'outbox-recovery-published',
+    snapshotRevision:0,headRevision:0,compactedThroughRevision:0,storageMode:'jsonb'};
+  const marked=await loaded.api.markWorkspaceEntityRecoveryPublished(owner,intentId,publication);
+  assert.equal(marked.ok,true);
+  const entries=[
+    {key:'recall.study.tracker.v1',value:JSON.stringify(active.state)},
+    {key:'recall.study.features.v1',value:JSON.stringify(active.featureState)},
+    {key:'nexus.test.recovery.queue',value:JSON.stringify({pending:{}})},
+    {key:'nexus.test.recovery.base',value:JSON.stringify({[owner]:{
+      state:active.state,featureState:active.featureState,serverVersion:publication.updated_at}})},
+    {key:'nexus.test.recovery.stamp',value:JSON.stringify({[owner]:publication.updated_at})},
+    {key:'nexus.test.recovery.conflicts',value:JSON.stringify({[owner]:[]})}
+  ];
+  await assert.rejects(()=>loaded.api.commitWorkspaceEntityRecovery(owner,intentId,entries,digest),
+    /Pending local Delta outbox entries have no exact verified recovery proof/,
+    'a recovery commit must stop rather than acknowledge outbox rows that were not proven in the published candidate');
+  const remaining=await loaded.api.readWorkspaceEntityOutboxGroups(owner,0,1000,4096);
+  assert.equal(remaining.groups.length,1,
+    'a blocked recovery commit must retain the parked local operation in IndexedDB');
+  assert.equal(remaining.groups[0].operationId,'parked-edit-operation');
+  const afterBlockedCommit=await loaded.api.readWorkspaceEntities(owner);
+  assert.equal(afterBlockedCommit.state.topics[0].name,'PARKED LOCAL EDIT',
+    'a blocked recovery commit must leave the active projection unchanged');
+  assert.equal(loaded.api.getStatus().entityRecoveryLocked,true,
+    'the recovery lock must remain held while pending outbox content is unresolved');
+  await loaded.api.deleteWorkspaceEntities(owner);
+}
+
+// A recovery journal with a matching owner/generation/cursor/outbox fingerprint
+// may acknowledge the exact pending sequence after the caller has verified the
+// published snapshot read-back.
+{
+  const owner='entity-delta-recovery-proven-outbox-owner';
+  const state={schema:3,streams:[{id:'proven-outbox-stream',name:'Commerce'}],
+    subjects:[{id:'proven-outbox-subject',streamId:'proven-outbox-stream',name:'Accounting'}],
+    topics:[{id:'proven-outbox-topic',subjectId:'proven-outbox-subject',name:'Remote baseline'}],
+    history:[],exams:[],settings:{}};
+  const features={version:1,journal:[],papers:[],goals:[],studyLogs:[]};
+  const native=new MemoryStorage([
+    ['recall.study.tracker.v1',JSON.stringify(state)],
+    ['recall.study.features.v1',JSON.stringify(features)],
+    ['nexus.cloud.last-user-id',owner]
+  ]);
+  const idb=new FakeIndexedDB(),loaded=loadApi(makeWindow(native,idb));
+  assert.equal(await loaded.api.bootstrap(),true);
+  await loaded.api.migrateWorkspaceEntities(owner,state,features,
+    {expectedRevision:loaded.api.getStatus().revision});
+  const cursor=await loaded.api.initializeWorkspaceEntityDeltaCursor(owner,0,'proven-outbox-baseline',true);
+  assert.equal(cursor.ok,true);
+  const pending=await loaded.api.writeWorkspaceEntityChanges(owner,[
+    {collection:'topics',id:'proven-outbox-topic',operation:'put',position:0,
+      value:{id:'proven-outbox-topic',subjectId:'proven-outbox-subject',name:'PARKED LOCAL EDIT'}}
+  ],{operationId:'proven-outbox-operation'});
+  assert.equal(pending.count,1);
+  // DLA-10B's durable operation envelope shares the IndexedDB outbox store but
+  // has its own owner-scoped namespace. DLA-09 recovery must not erase it as a
+  // side effect of retiring the exact proof-bound Delta operation.
+  const sharedOutboxRows=idb.databases.get('nexus-workspace-v1').stores.get('outbox');
+  const workspaceEnvelope={
+    key:'workspace-operation-outbox:'+encodeURIComponent(owner)+':dla09-envelope-operation',
+    kind:'workspace-operation',recordVersion:1,protocolVersion:1,
+    ownerId:owner,operationId:'dla09-envelope-operation',
+    operationType:'workspace-change',payloadVersion:1,
+    generation:cursor.generation,workspaceRevision:cursor.workspaceRevision,
+    baseRevision:1,targetRevision:null,sequence:1,dependsOn:[],
+    supersededOperationIds:[],supersededOperationCount:0,
+    requestHash:'a'.repeat(64),payload:{schema:3},changes:[],
+    trackerRoot:{},featureRoot:{},replaceEntities:false,
+    createdAt:'dla09-envelope-created',updatedAt:'dla09-envelope-created',
+    attemptCount:0,lastAttemptAt:null,nextAttemptAt:null,lastErrorCode:null,
+    deliveryState:'pending',acknowledgement:null
+  };
+  sharedOutboxRows.set(workspaceEnvelope.key,workspaceEnvelope);
+  idb.sortedKeys.delete(sharedOutboxRows);
+  const recoveryState=await loaded.api.readWorkspaceEntityDeltaRecoveryState(owner);
+  assert.equal(recoveryState.ok,true);
+  assert.equal(recoveryState.outbox.groupCount,1);
+  assert.equal(recoveryState.outbox.highWatermark,recoveryState.outbox.throughSequence);
+  assert.match(recoveryState.outbox.digest,/^[a-f0-9]{64}$/i);
+  const proof={
+    ownerId:owner,activeGeneration:recoveryState.activeGeneration,
+    workspaceRevision:recoveryState.workspaceRevision,
+    throughSequence:recoveryState.outbox.throughSequence,
+    groupCount:recoveryState.outbox.groupCount,
+    changeCount:recoveryState.outbox.changeCount,
+    digest:recoveryState.outbox.digest,localPayloadDigest:'f'.repeat(64),
+    cursor:{
+      generation:recoveryState.cursor.generation,
+      publishRevision:recoveryState.cursor.publishRevision,
+      acknowledgedSequence:recoveryState.cursor.acknowledgedSequence,
+      remoteHeadRevision:recoveryState.cursor.remoteHeadRevision,
+      snapshotUpdatedAt:recoveryState.cursor.snapshotUpdatedAt,
+      requiresPull:recoveryState.cursor.requiresPull
+    }
+  };
+  const active=await loaded.api.readWorkspaceEntities(owner);
+  assert.equal(active.state.topics[0].name,'PARKED LOCAL EDIT');
+  const intentId='nexus-recovery-proven-outbox';
+  const digest='c'.repeat(64);
+  const begun=await loaded.api.beginWorkspaceEntityRecovery(owner,{
+    intentId,candidateDigest:digest,baseUpdatedAt:'proven-outbox-baseline',
+    expectedHeadRevision:0,snapshotRevision:0,conflicts:[],
+    payloadMetadata:{schema:4},pendingOutboxProof:proof
+  });
+  assert.equal(begun.ok,true);
+  const staged=await loaded.api.migrateWorkspaceEntities(owner,active.state,active.featureState,{
+    expectedRevision:loaded.api.getStatus().revision,
+    deferActivation:true,recoveryIntentId:intentId,recoveryCandidateDigest:digest
+  });
+  assert.equal(staged.staged,true);
+  // A realistic old-generation cleanup backlog must not hold the successful
+  // recovery commit open after its new generation and cursor are already durable.
+  const staleGeneration='000000000000-stale-recovery-generation';
+  const staleGenerationPrefix='workspace-entity:'+encodeURIComponent(owner)+
+    ':'+encodeURIComponent(staleGeneration)+':';
+  const workspaceRows=idb.databases.get('nexus-workspace-v1').stores.get('workspaces');
+  for(let index=0;index<2000;index++){
+    const key=staleGenerationPrefix+'topics:'+String(index).padStart(5,'0');
+    workspaceRows.set(key,{key,ownerId:owner,generation:staleGeneration,entityRow:true,
+      collection:'topics',entityId:'stale-recovery-'+index});
+  }
+  // Direct fixture writes bypass FakeObjectStore.put(), which normally invalidates
+  // the cached key order used by bounded getAll() range queries.
+  idb.sortedKeys.delete(workspaceRows);
+  const staleRowsRemain=()=>[
+    ...idb.databases.get('nexus-workspace-v1').stores.get('workspaces').keys()
+  ].some(key=>key.startsWith(staleGenerationPrefix));
+  const publication={verified:true,updated_at:'proven-outbox-published',
+    snapshotRevision:0,headRevision:0,compactedThroughRevision:0,storageMode:'jsonb'};
+  const entries=[
+    {key:'recall.study.tracker.v1',value:JSON.stringify(active.state)},
+    {key:'recall.study.features.v1',value:JSON.stringify(active.featureState)},
+    {key:'nexus.test.recovery.queue',value:JSON.stringify({pending:{}})},
+    {key:'nexus.test.recovery.base',value:JSON.stringify({[owner]:{
+      state:active.state,featureState:active.featureState,serverVersion:publication.updated_at}})},
+    {key:'nexus.test.recovery.stamp',value:JSON.stringify({[owner]:publication.updated_at})},
+    {key:'nexus.test.recovery.conflicts',value:JSON.stringify({[owner]:[]})}
+  ];
+  const missingReadback=await loaded.api.markWorkspaceEntityRecoveryPublished(owner,intentId,publication);
+  assert.equal(missingReadback.ok,false,
+    'a pending outbox must not advance its recovery journal on publication/RPC success alone');
+  assert.equal(missingReadback.reason,'recovery_remote_readback_proof_required');
+  const stagedIntent=await loaded.api.readWorkspaceEntityRecovery(owner);
+  assert.ok(stagedIntent&&stagedIntent.intent&&stagedIntent.intent.key);
+  const migrationMetaForProof=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta');
+  migrationMetaForProof.set(stagedIntent.intent.key,{...stagedIntent.intent,phase:'published',publication});
+  await assert.rejects(()=>loaded.api.commitWorkspaceEntityRecovery(owner,intentId,entries,digest),
+    /exact remote snapshot read-back proof is missing or invalid/,
+    'the atomic commit must independently reject a journal advanced without exact read-back proof');
+  migrationMetaForProof.set(stagedIntent.intent.key,stagedIntent.intent);
+  const falsePreservationPublication={...publication,remoteReadbackProof:{
+    proofVersion:1,remoteReadbackVerified:true,pendingLocalChangesPreserved:false,
+    pendingLocalChangeCount:0,ownerId:owner,candidateDigest:digest,remotePayloadDigest:digest,
+    snapshotUpdatedAt:publication.updated_at,snapshotRevision:0,headRevision:0,
+    compactedThroughRevision:0,pendingSnapshotProof:null,pendingOutboxProof:proof
+  }};
+  const falsePreservation=await loaded.api.markWorkspaceEntityRecoveryPublished(
+    owner,intentId,falsePreservationPublication
+  );
+  assert.equal(falsePreservation.ok,false,
+    'a remote read-back without exact pending-change preservation must not advance the journal');
+  // Capture the deferred browser task so the test can run and await it
+  // deterministically, without relying on a 1.5-second wall-clock timer.
+  const deferredPruneCallbacks=[];
+  const originalWindowSetTimeout=loaded.context.window.setTimeout;
+  loaded.context.window.setTimeout=(callback,delay,...args)=>{
+    if(delay===1500){
+      deferredPruneCallbacks.push(()=>callback(...args));
+      return 0;
+    }
+    return originalWindowSetTimeout(callback,delay,...args);
+  };
+  const verifiedPublication={...publication,remoteReadbackProof:{
+    proofVersion:1,remoteReadbackVerified:true,pendingLocalChangesPreserved:true,
+    pendingLocalChangeCount:1,pendingOutboxOverlayApplied:true,
+    ownerId:owner,candidateDigest:digest,remotePayloadDigest:digest,
+    snapshotUpdatedAt:publication.updated_at,snapshotRevision:0,headRevision:0,
+    compactedThroughRevision:0,pendingSnapshotProof:null,pendingOutboxProof:proof
+  }};
+  const marked=await loaded.api.markWorkspaceEntityRecoveryPublished(owner,intentId,verifiedPublication);
+  assert.equal(marked.ok,true);
+  const committed=await loaded.api.commitWorkspaceEntityRecovery(owner,intentId,entries,digest);
+  assert.equal(committed.ok,true,'a matching exact outbox proof should permit atomic recovery commit');
+  assert.equal(staleRowsRemain(),true,
+    'the recovery commit must return before a large inactive-generation cleanup finishes');
+  assert.equal(deferredPruneCallbacks.length,1,
+    'the committed recovery must schedule exactly one inactive-generation cleanup task');
+  const cleanupResult=await deferredPruneCallbacks[0]();
+  assert.ok(cleanupResult&&cleanupResult.removed>=2000,
+    'the deferred task must remove the synthetic stale generation in bounded batches');
+  assert.equal(staleRowsRemain(),false,
+    'the inactive generation must be removed after the atomic recovery commit returns');
+  const remaining=await loaded.api.readWorkspaceEntityOutboxGroups(owner,0,1000,4096);
+  assert.equal(remaining.groups.length,0,
+    'only the proof-bound outbox sequence may be acknowledged after the verified recovery commit');
+  const committedOutboxRows=idb.databases.get('nexus-workspace-v1').stores.get('outbox');
+  const deltaPrefix='workspace-entity-change:'+encodeURIComponent(owner)+':';
+  assert.equal([...committedOutboxRows.keys()].some(key=>String(key).startsWith(deltaPrefix)),false,
+    'the exact proof-bound Delta changes and markers must be retired in the recovery transaction');
+  assert.deepEqual(committedOutboxRows.get(workspaceEnvelope.key),workspaceEnvelope,
+    'DLA-09 recovery must preserve the separate DLA-10B operation envelope until its own receipt');
+  const finalProjection=await loaded.api.readWorkspaceEntities(owner);
+  assert.equal(finalProjection.state.topics[0].name,'PARKED LOCAL EDIT');
+  const finalCursor=await loaded.api.readWorkspaceEntityDeltaCursor(owner);
+  assert.equal(finalCursor.ok,true);
+  assert.equal(finalCursor.cursor.generation,finalProjection.generation,
+    'the replacement cursor must point to the atomically activated generation');
+  assert.equal(finalCursor.cursor.acknowledgedSequence,proof.throughSequence,
+    'the cursor may acknowledge the parked group only after the exact read-back proof');
+  const finalRecoveryState=await loaded.api.readWorkspaceEntityDeltaRecoveryState(owner);
+  assert.equal(finalRecoveryState.ok,true);
+  assert.equal(finalRecoveryState.generationMismatch,false);
+  assert.equal(finalRecoveryState.outbox.groupCount,0);
+  const postRecovery=await loaded.api.writeWorkspaceEntityChanges(owner,[{
+    collection:'topics',id:'proven-outbox-topic',operation:'put',position:0,
+    value:{id:'proven-outbox-topic',subjectId:'proven-outbox-subject',name:'POST-RECOVERY EDIT'}
+  }],{operationId:'post-recovery-operation'});
+  assert.equal(postRecovery.count,1,
+    'a new operation must be accepted after the recovery lock is released');
+  const postRecoveryGroups=await loaded.api.readWorkspaceEntityOutboxGroups(
+    owner,proof.throughSequence,1000,4096);
+  assert.equal(postRecoveryGroups.groups.length,1,
+    'a new-generation operation appended after recovery must remain visible and must not be swept by old cleanup');
+  assert.equal(postRecoveryGroups.groups[0].operationId,'post-recovery-operation');
+  assert.equal(postRecoveryGroups.generation,finalProjection.generation);
+  const afterPostRecoveryOutboxRows=idb.databases.get('nexus-workspace-v1').stores.get('outbox');
+  assert.deepEqual(afterPostRecoveryOutboxRows.get(workspaceEnvelope.key),workspaceEnvelope,
+    'the DLA-10B envelope remains intact alongside the new Delta generation');
+  await loaded.api.deleteWorkspaceEntities(owner);
+}
+
+
+
+// DLA-09 isolated proof: a cancelled recovery-generation stage must preserve
+// the exact parked outbox group, its owner/generation binding, and the cursor's
+// acknowledged sequence across restart and an A→B→A account handoff.
+{
+  const owner='dla09-cancelled-recovery-outbox-owner';
+  const ownerB='dla09-cancelled-recovery-outbox-owner-b';
+  const state={schema:3,streams:[{id:'dla09-stream',name:'Commerce'}],
+    subjects:[{id:'dla09-subject',streamId:'dla09-stream',name:'Accounting'}],
+    topics:[{id:'dla09-topic',subjectId:'dla09-subject',name:'Remote baseline'}],
+    history:[],exams:[],settings:{}};
+  const features={version:1,journal:[],papers:[],goals:[],studyLogs:[]};
+  const native=new MemoryStorage([
+    ['recall.study.tracker.v1',JSON.stringify(state)],
+    ['recall.study.features.v1',JSON.stringify(features)],
+    ['nexus.cloud.last-user-id',owner]
+  ]);
+  const idb=new FakeIndexedDB(),loaded=loadApi(makeWindow(native,idb));
+  assert.equal(await loaded.api.bootstrap(),true,'DLA-09 cancellation fixture must initialize durable storage');
+  await loaded.api.migrateWorkspaceEntities(owner,state,features,
+    {expectedRevision:loaded.api.getStatus().revision});
+  const cursor=await loaded.api.initializeWorkspaceEntityDeltaCursor(owner,0,'dla09-cancelled-stage-baseline',true);
+  assert.equal(cursor.ok,true);
+  const parkedValue={id:'dla09-topic',subjectId:'dla09-subject',name:'PARKED LOCAL EDIT',
+    notes:'Exact parked edit must survive interrupted generation staging'};
+  const pending=await loaded.api.writeWorkspaceEntityChanges(owner,[{
+    collection:'topics',id:'dla09-topic',operation:'put',position:0,value:parkedValue
+  }],{operationId:'dla09-parked-operation'});
+  assert.equal(pending.count,1);
+  const migrationMetaStore=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta');
+  const cursorKey=[...migrationMetaStore.keys()].find(key=>
+    String(key).includes(encodeURIComponent(owner))&&String(key).includes('cursor'));
+  assert.ok(cursorKey,'the owner-bound Delta cursor record must exist');
+  const staleCursor={...migrationMetaStore.get(cursorKey),generation:'stale-generation-before-recovery'};
+  migrationMetaStore.set(cursorKey,staleCursor);
+  const fastCursor=await loaded.api.readWorkspaceEntityDeltaCursor(owner);
+  assert.equal(fastCursor.ok,false,'the normal cursor reader must fail closed on a generation mismatch');
+  assert.equal(fastCursor.reason,'local_delta_cursor_mismatch');
+  const before=await loaded.api.readWorkspaceEntityDeltaRecoveryState(owner);
+  assert.equal(before.ok,true,'the recovery reader must still expose the parked outbox on cursor mismatch');
+  assert.equal(before.generationMismatch,true);
+  assert.equal(before.ownerId,owner);
+  assert.equal(before.outbox.groupCount,1);
+  assert.equal(before.outbox.groups[0].operationId,'dla09-parked-operation');
+  assert.equal(before.cursor.generation,'stale-generation-before-recovery');
+  assert.equal(before.cursor.acknowledgedSequence,0);
+  const proof={
+    ownerId:owner,activeGeneration:before.activeGeneration,
+    workspaceRevision:before.workspaceRevision,
+    throughSequence:before.outbox.throughSequence,
+    groupCount:before.outbox.groupCount,changeCount:before.outbox.changeCount,
+    digest:before.outbox.digest,localPayloadDigest:'f'.repeat(64),
+    cursor:{
+      generation:before.cursor.generation,publishRevision:before.cursor.publishRevision,
+      acknowledgedSequence:before.cursor.acknowledgedSequence,
+      remoteHeadRevision:before.cursor.remoteHeadRevision,
+      snapshotUpdatedAt:before.cursor.snapshotUpdatedAt,
+      requiresPull:before.cursor.requiresPull
+    }
+  };
+  const intentId='dla09-cancelled-recovery-intent',candidateDigest='d'.repeat(64);
+  const begun=await loaded.api.beginWorkspaceEntityRecovery(owner,{
+    intentId,candidateDigest,baseUpdatedAt:'dla09-cancelled-stage-baseline',
+    expectedHeadRevision:0,snapshotRevision:0,conflicts:[],
+    payloadMetadata:{schema:4},pendingOutboxProof:proof
+  });
+  assert.equal(begun.ok,true,'the recovery intent must bind the parked outbox proof');
+  const activeBefore=await loaded.api.readWorkspaceEntities(owner);
+  assert.equal(activeBefore.state.topics[0].name,'PARKED LOCAL EDIT');
+  const candidateState={
+    ...activeBefore.state,
+    // ENTITY_MIGRATION_BATCH_SIZE is 8,000. Exceed it so the first
+    // committed batch yields, the injected abort fires, and the next batch is
+    // deterministically prevented from starting.
+    topics:[parkedValue,...Array.from({length:8200},(_,index)=>({
+      id:'dla09-staged-topic-'+index,subjectId:'dla09-subject',
+      name:'Staged candidate topic '+index
+    }))]
+  };
+  const controller=new AbortController();
+  let rowBatchCommitted=false;
+  // Abort from the fake IndexedDB commit hook, after the first 8,000-row batch
+  // is durably committed but before migrateWorkspaceEntities resumes after
+  // writeBatch(). The diagnostic stage must therefore already have advanced
+  // beyond the completed row write, without relying on wall-clock scheduler timing.
+  idb.onWriteTransactionComplete=stores=>{
+    if(!rowBatchCommitted&&stores.includes('workspaces')){
+      rowBatchCommitted=true;
+      controller.abort(new Error('Synthetic account handoff during recovery staging.'));
+    }
+  };
+  await assert.rejects(loaded.api.migrateWorkspaceEntities(owner,candidateState,activeBefore.featureState,{
+    expectedRevision:loaded.api.getStatus().revision,
+    deferActivation:true,recoveryIntentId:intentId,
+    recoveryCandidateDigest:candidateDigest,signal:controller.signal
+  }),error=>{
+    assert.equal(error.name,'AbortError');
+    assert.equal(error.code,'NEXUS_SYNC_CANCELLED');
+    assert.equal(error.nexusEntityProjectionFailureStage,'generate-rows');
+    return true;
+  },'the recovery stage must stop immediately after the first committed row batch');
+  idb.onWriteTransactionComplete=null;
+  assert.equal(rowBatchCommitted,true,
+    'the test must inject cancellation only after a real IndexedDB row batch commits');
+
+  const manifestStore=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta');
+  const manifest=manifestStore.get('workspace-entities:'+encodeURIComponent(owner));
+  assert.ok(manifest,'the active owner manifest must remain present after interrupted staging');
+  assert.equal(manifest.status,'ready');
+  assert.equal(manifest.activeGeneration,before.activeGeneration);
+  assert.equal(manifest.pendingGeneration,null);
+  assert.equal(manifest.pendingRecoveryIntentId,null);
+
+  const interruptedIntent=await loaded.api.readWorkspaceEntityRecovery(owner);
+  assert.ok(interruptedIntent&&interruptedIntent.intent,
+    'the prepared recovery journal must remain durable for a safe retry');
+  assert.equal(interruptedIntent.intent.phase,'prepared');
+  assert.equal(loaded.api.getStatus().entityRecoveryLocked,true,
+    'the owner write lock must remain held while the recovery journal is pending');
+  const after=await loaded.api.readWorkspaceEntityDeltaRecoveryState(owner);
+  assert.equal(after.ok,true,'the recovery reader must still expose the preserved outbox after staging abort');
+  assert.equal(after.ownerId,owner);
+  assert.equal(after.activeGeneration,before.activeGeneration);
+  assert.equal(after.generationMismatch,true);
+  assert.equal(after.cursor.generation,'stale-generation-before-recovery');
+  assert.equal(after.outbox.groupCount,1);
+  assert.equal(after.outbox.digest,before.outbox.digest);
+  assert.equal(after.cursor.acknowledgedSequence,before.cursor.acknowledgedSequence,
+    'an interrupted stage must not advance the acknowledged cursor sequence');
+  assert.equal(after.outbox.groups[0].operationId,'dla09-parked-operation');
+  assert.deepEqual(after.outbox.groups[0].changes[0].value,parkedValue);
+  const outboxStore=idb.databases.get('nexus-workspace-v1').stores.get('outbox');
+  const markerKey='workspace-entity-change:'+encodeURIComponent(owner)+
+    ':op:'+encodeURIComponent('dla09-parked-operation');
+  const marker=outboxStore.get(markerKey);
+  assert.ok(marker,'the exact operation marker must remain physically durable after cancellation');
+  assert.equal(marker.ownerId,owner);
+  assert.equal(marker.generation,before.activeGeneration);
+  const activeAfter=await loaded.api.readWorkspaceEntities(owner);
+  assert.equal(activeAfter.generation,before.activeGeneration);
+  assert.equal(activeAfter.state.topics[0].name,'PARKED LOCAL EDIT',
+    'the active generation must continue to expose the exact parked edit');
+
+  // A new adapter instance represents a page reload. The journal and outbox
+  // must remain recoverable without clearing the pending group or cursor.
+  const restarted=loadApi(makeWindow(native,idb));
+  assert.equal(await restarted.api.bootstrap(),true);
+  const restartedIntent=await restarted.api.readWorkspaceEntityRecovery(owner);
+  assert.ok(restartedIntent&&restartedIntent.intent);
+  assert.equal(restartedIntent.intent.phase,'prepared');
+  const afterRestart=await restarted.api.readWorkspaceEntityDeltaRecoveryState(owner);
+  assert.equal(afterRestart.ok,true);
+  assert.equal(afterRestart.generationMismatch,true);
+  assert.equal(afterRestart.outbox.digest,before.outbox.digest);
+  assert.equal(afterRestart.cursor.generation,'stale-generation-before-recovery');
+  assert.equal(afterRestart.cursor.acknowledgedSequence,before.cursor.acknowledgedSequence);
+  assert.equal(afterRestart.outbox.groups[0].changes[0].value.notes,parkedValue.notes);
+
+  // Switch to an unrelated owner and back. The parked group must remain isolated
+  // under Account A's owner/generation prefix and never appear in Account B's view.
+  const bState={schema:3,streams:[{id:'dla09-b-stream',name:'B only'}],
+    subjects:[],topics:[{id:'dla09-b-topic',name:'ACCOUNT B ONLY'}],history:[],exams:[],settings:{}};
+  await restarted.api.commitLocalStorageEntries([
+    {key:'nexus.cloud.last-user-id',value:ownerB},
+    {key:'recall.study.tracker.v1',value:JSON.stringify(bState)},
+    {key:'recall.study.features.v1',value:JSON.stringify(features)}
+  ]);
+  assert.equal(restarted.context.window.localStorage.getItem('nexus.cloud.last-user-id'),ownerB);
+  assert.equal(JSON.parse(restarted.context.window.localStorage.getItem('recall.study.tracker.v1')).topics[0].name,
+    'ACCOUNT B ONLY');
+  assert.equal(await restarted.api.readWorkspaceEntities(ownerB),null,
+    'Account B must not inherit Account A entity projection rows');
+  await restarted.api.commitLocalStorageEntries([
+    {key:'nexus.cloud.last-user-id',value:owner},
+    {key:'recall.study.tracker.v1',value:JSON.stringify(activeBefore.state)},
+    {key:'recall.study.features.v1',value:JSON.stringify(activeBefore.featureState)}
+  ]);
+  const afterReturn=await restarted.api.readWorkspaceEntityDeltaRecoveryState(owner);
+  assert.equal(afterReturn.ok,true);
+  assert.equal(afterReturn.ownerId,owner);
+  assert.equal(afterReturn.activeGeneration,before.activeGeneration);
+  assert.equal(afterReturn.generationMismatch,true);
+  assert.equal(afterReturn.outbox.digest,before.outbox.digest);
+  assert.equal(afterReturn.cursor.generation,'stale-generation-before-recovery');
+  assert.equal(afterReturn.cursor.acknowledgedSequence,before.cursor.acknowledgedSequence);
+  assert.deepEqual(afterReturn.outbox.groups[0].changes[0].value,parkedValue);
+  const finalActive=await restarted.api.readWorkspaceEntities(owner);
+  assert.equal(finalActive.generation,before.activeGeneration);
+  assert.equal(finalActive.state.topics[0].name,'PARKED LOCAL EDIT');
+}
+
+// The storage layer independently checks the staged candidate against the exact
+// pending outbox values. A caller-supplied read-back flag/digest cannot clear the
+// outbox if the candidate row itself contains a different value.
+{
+  const owner='entity-delta-recovery-wrong-outbox-candidate-owner';
+  const state={schema:3,streams:[{id:'wrong-outbox-stream',name:'Commerce'}],
+    subjects:[{id:'wrong-outbox-subject',streamId:'wrong-outbox-stream',name:'Accounting'}],
+    topics:[{id:'wrong-outbox-topic',subjectId:'wrong-outbox-subject',name:'Remote baseline'}],
+    history:[],exams:[],settings:{}};
+  const features={version:1,journal:[],papers:[],goals:[],studyLogs:[]};
+  const native=new MemoryStorage([
+    ['recall.study.tracker.v1',JSON.stringify(state)],
+    ['recall.study.features.v1',JSON.stringify(features)],
+    ['nexus.cloud.last-user-id',owner]
+  ]);
+  const idb=new FakeIndexedDB(),loaded=loadApi(makeWindow(native,idb));
+  assert.equal(await loaded.api.bootstrap(),true);
+  await loaded.api.migrateWorkspaceEntities(owner,state,features,
+    {expectedRevision:loaded.api.getStatus().revision});
+  const cursor=await loaded.api.initializeWorkspaceEntityDeltaCursor(owner,0,'wrong-outbox-baseline',true);
+  assert.equal(cursor.ok,true);
+  const parkedValue={id:'wrong-outbox-topic',subjectId:'wrong-outbox-subject',name:'PARKED LOCAL EDIT'};
+  const pending=await loaded.api.writeWorkspaceEntityChanges(owner,[
+    {collection:'topics',id:'wrong-outbox-topic',operation:'put',position:0,value:parkedValue}
+  ],{operationId:'wrong-outbox-operation'});
+  assert.equal(pending.count,1);
+  const recoveryState=await loaded.api.readWorkspaceEntityDeltaRecoveryState(owner);
+  const proof={
+    ownerId:owner,activeGeneration:recoveryState.activeGeneration,
+    workspaceRevision:recoveryState.workspaceRevision,
+    throughSequence:recoveryState.outbox.throughSequence,
+    groupCount:recoveryState.outbox.groupCount,
+    changeCount:recoveryState.outbox.changeCount,
+    digest:recoveryState.outbox.digest,localPayloadDigest:'f'.repeat(64),
+    cursor:{
+      generation:recoveryState.cursor.generation,
+      publishRevision:recoveryState.cursor.publishRevision,
+      acknowledgedSequence:recoveryState.cursor.acknowledgedSequence,
+      remoteHeadRevision:recoveryState.cursor.remoteHeadRevision,
+      snapshotUpdatedAt:recoveryState.cursor.snapshotUpdatedAt,
+      requiresPull:recoveryState.cursor.requiresPull
+    }
+  };
+  const active=await loaded.api.readWorkspaceEntities(owner);
+  const wrongCandidateState={...active.state,topics:[{
+    ...parkedValue,name:'WRONG REMOTE VALUE'
+  }]};
+  const intentId='nexus-recovery-wrong-outbox-candidate';
+  const digest='b'.repeat(64);
+  const begun=await loaded.api.beginWorkspaceEntityRecovery(owner,{
+    intentId,candidateDigest:digest,baseUpdatedAt:'wrong-outbox-baseline',
+    expectedHeadRevision:0,snapshotRevision:0,conflicts:[],
+    payloadMetadata:{schema:4},pendingOutboxProof:proof
+  });
+  assert.equal(begun.ok,true);
+  const staged=await loaded.api.migrateWorkspaceEntities(owner,wrongCandidateState,active.featureState,{
+    expectedRevision:loaded.api.getStatus().revision,
+    deferActivation:true,recoveryIntentId:intentId,recoveryCandidateDigest:digest
+  });
+  assert.equal(staged.staged,true);
+  const publication={verified:true,updated_at:'wrong-outbox-published',
+    snapshotRevision:0,headRevision:0,compactedThroughRevision:0,storageMode:'jsonb',
+    remoteReadbackProof:{
+      proofVersion:1,remoteReadbackVerified:true,pendingLocalChangesPreserved:true,
+      pendingLocalChangeCount:1,pendingOutboxOverlayApplied:true,ownerId:owner,
+      candidateDigest:digest,remotePayloadDigest:digest,
+      snapshotUpdatedAt:'wrong-outbox-published',snapshotRevision:0,headRevision:0,
+      compactedThroughRevision:0,pendingSnapshotProof:null,pendingOutboxProof:proof
+    }};
+  const marked=await loaded.api.markWorkspaceEntityRecoveryPublished(owner,intentId,publication);
+  assert.equal(marked.ok,true,
+    'the proof envelope may advance only to the published phase; the commit still independently checks exact row content');
+  const entries=[
+    {key:'recall.study.tracker.v1',value:JSON.stringify(wrongCandidateState)},
+    {key:'recall.study.features.v1',value:JSON.stringify(active.featureState)},
+    {key:'nexus.test.recovery.queue',value:JSON.stringify({pending:{}})},
+    {key:'nexus.test.recovery.base',value:JSON.stringify({[owner]:{
+      state:wrongCandidateState,featureState:active.featureState,serverVersion:publication.updated_at}})},
+    {key:'nexus.test.recovery.stamp',value:JSON.stringify({[owner]:publication.updated_at})},
+    {key:'nexus.test.recovery.conflicts',value:JSON.stringify({[owner]:[]})}
+  ];
+  await assert.rejects(()=>loaded.api.commitWorkspaceEntityRecovery(owner,intentId,entries,digest),
+    /exact pending Delta outbox values are not present in the recovery candidate/,
+    'a wrong record value must block the atomic acknowledgement even when the proof digest/flags are present');
+  const remaining=await loaded.api.readWorkspaceEntityOutboxGroups(owner,0,1000,4096);
+  assert.equal(remaining.groups.length,1,
+    'the wrong candidate must not clear the pending outbox group');
+  const afterBlockedCommit=await loaded.api.readWorkspaceEntities(owner);
+  assert.equal(afterBlockedCommit.state.topics[0].name,'PARKED LOCAL EDIT',
+    'the active projection must remain the exact parked value when the candidate proof is false');
+  assert.equal(loaded.api.getStatus().entityRecoveryLocked,true,
+    'the recovery lock must remain held until exact pending content is proven');
+  await loaded.api.deleteWorkspaceEntities(owner);
 }
 
 // Waiting for entity synchronization must drain tasks appended while the
@@ -2049,3 +3139,901 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 0));
 }
 
 console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth isolation, durable reload, atomic batches, delete tombstones, delta cursor receipt atomicity, recovery journal restart at prepared/staged/published phases, recovery write locks, failed-write recovery, and account-handoff isolation.');
+
+
+// DLA-08D: cancellation during projection-readiness preflight must propagate
+// immediately instead of falling through to full-workspace serialization.
+{
+  const appCoreSource=readFileSync(resolve(root,'app-core.js'),'utf8');
+  const projectionStart=appCoreSource.indexOf('  window.NexusRebuildEntityProjection=async(options={})=>{');
+  const projectionEnd=appCoreSource.indexOf('\n  function notify(',projectionStart);
+  assert.ok(projectionStart>=0&&projectionEnd>projectionStart,
+    'the projection rebuild entrypoint must be available for isolated cancellation testing');
+  const projectionSource=appCoreSource.slice(projectionStart,projectionEnd).trim();
+  const controller=new AbortController();
+  let serializedValues=0,projectionWrites=0;
+  const context={
+    window:{
+      NexusStorage:{
+        isEnabled:()=>true,
+        getWorkspaceEntityProjectionReadiness:async()=>{
+          controller.abort(new Error('projection readiness cancelled'));
+          return {ready:true,generation:'obsolete-generation',workspaceRevision:1,rowCount:1};
+        },
+        syncWorkspaceEntities:async()=>{projectionWrites++;return {ok:true};}
+      }
+    },
+    localStorage:{getItem:()=> 'projection-cancel-owner'},
+    state:{topics:[{id:'large-workspace-record'}]},
+    Error,
+    JSON:{
+      parse:JSON.parse,
+      stringify(value){serializedValues++;return JSON.stringify(value);}
+    },
+    console:{warn(){}}
+  };
+  vm.runInNewContext(projectionSource,context,{filename:'app-core-projection-cancellation-test.js'});
+  await assert.rejects(
+    context.window.NexusRebuildEntityProjection({signal:controller.signal}),
+    /projection readiness cancelled/,
+    'readiness cancellation must propagate rather than fall through to a guarded rebuild'
+  );
+  assert.equal(serializedValues,0,
+    'a cancelled readiness probe must not serialize the large compatibility workspace');
+  assert.equal(projectionWrites,0,
+    'a cancelled readiness probe must not schedule an IndexedDB projection write');
+  console.log('DLA-08D projection-readiness cancellation regression passed.');
+}
+
+
+// DLA-08E: a verified remote update may be applied over a newer local workspace
+// revision only when every local mutation is represented by a valid, non-overlapping
+// outbox. Position-changing remote mutations in a locally edited collection fail closed.
+{
+  const owner='delta-remote-apply-with-pending-local-outbox-owner';
+  const state={
+    schema:3,
+    streams:[{id:'delta-stream',name:'Commerce'}],
+    subjects:[{id:'delta-subject',streamId:'delta-stream',name:'Accounting'}],
+    topics:[
+      {id:'topic-local',subjectId:'delta-subject',name:'Original local topic'},
+      {id:'topic-remote',subjectId:'delta-subject',name:'Original remote topic'}
+    ],
+    history:[],exams:[],settings:{theme:'dark'}
+  };
+  const features={version:1,journal:[],papers:[],goals:[],studyLogs:[],selectedTopicIds:[]};
+  const native=new MemoryStorage([
+    ['recall.study.tracker.v1',JSON.stringify(state)],
+    ['recall.study.features.v1',JSON.stringify(features)],
+    ['nexus.cloud.last-user-id',owner]
+  ]);
+  const idb=new FakeIndexedDB(),loaded=loadApi(makeWindow(native,idb));
+  assert.equal(await loaded.api.bootstrap(),true);
+  await loaded.api.migrateWorkspaceEntities(owner,state,features,
+    {expectedRevision:loaded.api.getStatus().revision});
+  const initialCursor=await loaded.api.initializeWorkspaceEntityDeltaCursor(
+    owner,0,'delta-local-snapshot-stamp',true);
+  assert.equal(initialCursor.ok,true);
+
+  const localState=clone(state);
+  localState.topics[0].name='Local edit that must remain queued';
+  const markerKey=loaded.api.getWorkspaceEntityRevisionKey(owner);
+  await loaded.api.commitLocalStorageEntries([
+    {key:'recall.study.tracker.v1',value:JSON.stringify(localState)},
+    {key:'recall.study.features.v1',value:JSON.stringify(features)},
+    {key:markerKey,value:'1'}
+  ]);
+  const localProjection=await loaded.api.syncWorkspaceEntities(owner,[
+    {collection:'topics',id:'topic-local',operation:'put',position:0,value:localState.topics[0]}
+  ],{
+    trackerSnapshotJson:JSON.stringify(localState),
+    featureSnapshotJson:JSON.stringify(features)
+  });
+  assert.equal(localProjection.mode,'incremental',
+    'a single durable local workspace revision must create an incremental outbox rather than rebuild the projection');
+
+  const beforeApply=await loaded.api.readWorkspaceEntityDeltaCursor(owner);
+  assert.equal(beforeApply.ok,true);
+  assert.ok(beforeApply.cursor.workspaceRevision<beforeApply.workspaceRevision,
+    'the local edit must advance the durable workspace revision while leaving the remote cursor behind');
+  const outboxBefore=await loaded.api.readWorkspaceEntityOutboxGroups(
+    owner,beforeApply.cursor.acknowledgedSequence,1000,1048576);
+  assert.equal(outboxBefore.snapshotRequired,false);
+  assert.equal(outboxBefore.groups.length,1);
+  assert.equal(outboxBefore.groups[0].changeCount,1);
+
+  const remoteUpdate={
+    revision:1,operation_id:'remote-topic-in-place-update',
+    changes:[{collection:'topics',id:'topic-remote',operation:'put',position:1,
+      value:{...state.topics[1],name:'Remote update at stable position'}}]
+  };
+  const applied=await loaded.api.applyWorkspaceEntityDeltaGroup(owner,remoteUpdate,0,1);
+  assert.equal(applied.ok,true,
+    'a remote in-place update to a different entity must apply over a fully verified pending local outbox: '+JSON.stringify(applied));
+  assert.equal(applied.applied,1);
+  const afterApply=await loaded.api.readWorkspaceEntities(owner);
+  assert.equal(afterApply.state.topics.find(topic=>topic.id==='topic-local').name,
+    'Local edit that must remain queued');
+  assert.equal(afterApply.state.topics.find(topic=>topic.id==='topic-remote').name,
+    'Remote update at stable position');
+  const afterCursor=await loaded.api.readWorkspaceEntityDeltaCursor(owner);
+  assert.equal(afterCursor.ok,true);
+  assert.equal(afterCursor.cursor.workspaceRevision,afterCursor.workspaceRevision,
+    'successful remote application must align the cursor to the current durable workspace revision');
+  assert.equal(afterCursor.cursor.publishRevision,1);
+  assert.equal(afterCursor.cursor.acknowledgedSequence,0,
+    'applying a remote group must not acknowledge the pending local outbox');
+  const outboxAfter=await loaded.api.readWorkspaceEntityOutboxGroups(
+    owner,afterCursor.cursor.acknowledgedSequence,1000,1048576);
+  assert.equal(outboxAfter.groups.length,1,
+    'the independent local edit must remain queued for the outbound publisher');
+  assert.equal(outboxAfter.groups[0].changes[0].id,'topic-local');
+
+  const unsafeDelete=await loaded.api.applyWorkspaceEntityDeltaGroup(owner,{
+    revision:2,operation_id:'remote-topic-delete-requires-rebase',
+    changes:[{collection:'topics',id:'topic-remote',operation:'delete'}]
+  },1,2);
+  assert.equal(unsafeDelete.ok,false);
+  assert.equal(unsafeDelete.snapshotRequired,true);
+  assert.equal(unsafeDelete.reason,'local_outbox_position_rebase_required',
+    'a delete in a collection with pending local positions must use recovery rather than silently shift queued positions');
+  const afterRejectedDelete=await loaded.api.readWorkspaceEntities(owner);
+  assert.equal(afterRejectedDelete.state.topics.some(topic=>topic.id==='topic-remote'),true,
+    'a rejected position-changing remote mutation must not partially alter the active generation');
+  const cursorAfterRejectedDelete=await loaded.api.readWorkspaceEntityDeltaCursor(owner);
+  assert.equal(cursorAfterRejectedDelete.cursor.publishRevision,1);
+  assert.equal((await loaded.api.readWorkspaceEntityOutboxGroups(
+    owner,cursorAfterRejectedDelete.cursor.acknowledgedSequence,1000,1048576)).groups.length,1,
+    'the local outbox must remain intact after a rejected remote position change');
+  console.log('DLA-08E pending-local-outbox remote-apply regression passed.');
+}
+
+{
+  const ownerA='account-A',ownerB='account-B',ownerC='account-cap',ownerD='account-save-paths';
+  const makeState=(topicId,name)=>({
+    schema:3,streams:[{id:'stream-'+topicId,name:'Commerce'}],
+    subjects:[{id:'subject-'+topicId,streamId:'stream-'+topicId,name:'Accounting'}],
+    topics:[{id:topicId,subjectId:'subject-'+topicId,name,notes:'',reviewCount:0,streak:0,lapses:0}],
+    history:[],exams:[],settings:{theme:'dark'}
+  });
+  const makeFeatures=()=>({version:1,journal:[],papers:[],goals:[],studyLogs:[],
+    fsrsSettings:{request_retention:0.9,maximum_interval:120,enable_fuzz:false,w:null}});
+  const rootsFor=(state,features)=>({
+    trackerRoot:{schema:state.schema,settings:state.settings||{}},
+    featureRoot:{version:features.version||1,fsrsSettings:features.fsrsSettings||{}}
+  });
+  const native=new MemoryStorage([
+    ['recall.study.tracker.v1',JSON.stringify(makeState('topic-A','Initial A'))],
+    ['recall.study.features.v1',JSON.stringify(makeFeatures())],
+    ['nexus.cloud.last-user-id',ownerA]
+  ]);
+  const idb=new FakeIndexedDB(),loaded=loadApi(makeWindow(native,idb));
+  assert.equal(await loaded.api.bootstrap(),true,'DLA-10B integrated save fixture must initialize durable storage');
+  const queue=loadQueueStack(loaded.context),localStorage=loaded.context.window.localStorage;
+  const stateA=makeState('topic-A','Initial A'),featuresA=makeFeatures();
+  await loaded.api.migrateWorkspaceEntities(ownerA,stateA,featuresA,
+    {expectedRevision:loaded.api.getStatus().revision});
+  const initialProjection=await loaded.api.readWorkspaceEntities(ownerA);
+  assert.ok(initialProjection&&initialProjection.generation,'the initial owner projection must have a verified generation');
+  let saveSequence=0;
+  const stageWorkspaceCommit=(api,queueApi,storage,owner,state,features,changes,replace=false,extraOptions={})=>{
+    const roots=rootsFor(state,features),cards=Object.fromEntries((state.topics||[])
+      .filter(topic=>topic&&topic.fsrs).map(topic=>[String(topic.id),topic.fsrs])),entries=[
+      {key:'recall.study.tracker.v1',value:JSON.stringify(state)},
+      {key:'recall.study.features.v1',value:JSON.stringify(features)},
+      {key:'nexus.fsrs.cards.v1',value:JSON.stringify(cards)},
+      {key:'nexus.fsrs.settings.v1',value:JSON.stringify(features.fsrsSettings||{})}
+    ];
+    const revisionKey=api.getWorkspaceEntityRevisionKey(owner);
+    if(revisionKey)entries.push({key:revisionKey,value:'dla10b-'+(++saveSequence)});
+    const result=queueApi.commitWorkspace(storage,entries,{state,featureState:features},{
+      returnOperationPayload:false,entityChanges:changes,trackerRoot:roots.trackerRoot,
+      featureRoot:roots.featureRoot,replaceEntities:replace,...extraOptions
+    });
+    assert.equal(result.queued,true,'signed-in workspace edits must enter the owner-scoped durable queue');
+    assert.ok(result.durablePromise&&typeof result.durablePromise.then==='function',
+      'commitWorkspace must expose the exact durable transaction promise');
+    return {result,roots,state,features,changes,replace};
+  };
+  const commitAndSync=async(api,queueApi,storage,owner,state,features,changes,replace=false,extraOptions={})=>{
+    const staged=stageWorkspaceCommit(api,queueApi,storage,owner,state,features,changes,replace,extraOptions);
+    await staged.result.durablePromise;
+    let sync=null,syncError=null;
+    try{
+      sync=await api.syncWorkspaceEntities(owner,changes,{
+        trackerRoot:staged.roots.trackerRoot,featureRoot:staged.roots.featureRoot,
+        trackerSnapshotJson:JSON.stringify(state),featureSnapshotJson:JSON.stringify(features),
+        replace,durablePromise:staged.result.durablePromise
+      });
+    }catch(error){
+      // A full replacement must not bypass DLA-09's receipt-bound recovery
+      // boundary when older entity-change groups are still parked. The local
+      // snapshot/legacy queue/workspace envelope already committed atomically;
+      // projection replay stays blocked until protected recovery reconciles it.
+      if(!error||error.code!=='NEXUS_PENDING_OUTBOX_REQUIRES_RECOVERY')throw error;
+      syncError=error;
+    }
+    return {...staged,sync,syncError,projectionSyncBlocked:!!syncError};
+  };
+  const switchOwner=async(api,storage,owner,state,features)=>{
+    const cards=Object.fromEntries((state.topics||[]).filter(topic=>topic&&topic.fsrs)
+      .map(topic=>[String(topic.id),topic.fsrs]));
+    const durable=api.commitLocalStorageEntries([
+      {key:'nexus.cloud.last-user-id',value:owner},
+      {key:'recall.study.tracker.v1',value:JSON.stringify(state)},
+      {key:'recall.study.features.v1',value:JSON.stringify(features)},
+      {key:'nexus.fsrs.cards.v1',value:JSON.stringify(cards)},
+      {key:'nexus.fsrs.settings.v1',value:JSON.stringify(features.fsrsSettings||{})}
+    ],{workspaceOperations:[]});
+    await durable;
+    let projection=await api.readWorkspaceEntities(owner);
+    if(!projection){
+      await api.migrateWorkspaceEntities(owner,state,features,{expectedRevision:api.getStatus().revision});
+      projection=await api.readWorkspaceEntities(owner);
+    }
+    return {ownerId:owner,projection};
+  };
+
+  // Import/undo/reset-style replacement is valid before a Delta outbox exists.
+  // It must publish a new generation and rebind the unattempted durable envelope.
+  const replacementState=clone(stateA);
+  replacementState.topics[0].name='Restored topic A';
+  const replacementFeatures=clone(featuresA);
+  replacementFeatures.papers.push({id:'paper-A1',title:'Imported paper'});
+  const replacementCommit=await commitAndSync(loaded.api,queue,localStorage,ownerA,
+    replacementState,replacementFeatures,null,true);
+  const replacementOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(replacementOutbox.ok,true);
+  assert.equal(replacementOutbox.operations.length,1);
+  assert.equal(replacementOutbox.operations[0].operationId,replacementCommit.result.operation.operationId);
+  assert.equal(replacementOutbox.operations[0].replaceEntities,true);
+  assert.notEqual(replacementOutbox.operations[0].generation,initialProjection.generation,
+    'a replacement save must be rebound to the newly verified entity generation');
+  assert.equal(replacementOutbox.operations[0].payload.state.topics[0].name,'Restored topic A');
+
+  // Real app-core review semantics: topic schedule and history row enter one
+  // commitWorkspace call, atomically persisting both snapshots and one envelope.
+  const reviewedState=clone(replacementState);
+  reviewedState.topics[0].name='Reviewed topic A';
+  reviewedState.topics[0].reviewCount=1;
+  reviewedState.topics[0].fsrs={stability:12,difficulty:5,reps:1,lapses:0,
+    lastReview:'2026-11-29',due:'2026-12-06',intervalDays:7};
+  const reviewEntry={id:'review-A1',topicId:'topic-A',rating:4,reviewedAt:'2026-11-29',
+    intervalDays:7,dueDate:'2026-12-06',note:'Integrated durable review'};
+  reviewedState.history.unshift(reviewEntry);
+  const reviewChanges=[
+    {collection:'topics',id:'topic-A',operation:'put',position:0,value:reviewedState.topics[0]},
+    {collection:'history',id:'review-A1',operation:'put',position:0,value:reviewEntry}
+  ];
+  const reviewCommit=await commitAndSync(loaded.api,queue,localStorage,ownerA,reviewedState,replacementFeatures,reviewChanges,false);
+  const reviewSnapshot=await loaded.api.getWorkspace(ownerA);
+  assert.equal(reviewSnapshot.state.topics[0].name,'Reviewed topic A');
+  assert.equal(reviewSnapshot.state.history[0].id,'review-A1');
+  const legacyReview=queue.getPending(localStorage,ownerA);
+  assert.equal(legacyReview.operationId,reviewCommit.result.operation.operationId,
+    'the legacy snapshot queue must remain readable and point at the same accepted save');
+  const reviewOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(reviewOutbox.ok,true,'the integrated review envelope must be replayable after projection verification');
+  assert.equal(reviewOutbox.operations.length,1);
+  assert.equal(reviewOutbox.operations[0].operationId,reviewCommit.result.operation.operationId);
+  assert.equal(reviewOutbox.operations[0].ownerId,ownerA);
+  assert.equal(reviewOutbox.operations[0].recordVersion,1);
+  assert.equal(reviewOutbox.operations[0].protocolVersion,1);
+  assert.equal(reviewOutbox.operations[0].generation,replacementOutbox.operations[0].generation);
+  assert.equal(reviewOutbox.operations[0].workspaceRevision,reviewSnapshot.workspaceRevision);
+  assert.deepEqual(reviewOutbox.operations[0].changes.map(change=>change.collection),['topics','history']);
+  assert.deepEqual(reviewOutbox.operations[0].payload.state.topics[0].fsrs,reviewedState.topics[0].fsrs,
+    'the review operation payload must include its FSRS memory update in the same logical commit');
+  assert.match(reviewOutbox.operations[0].requestHash,/^[a-f0-9]{64}$/);
+  assert.deepEqual(reviewOutbox.operations[0].supersededOperationIds,[replacementCommit.result.operation.operationId]);
+
+  // Study Hub uses the same atomic save path; a newer unattempted snapshot may
+  // supersede the review snapshot while preserving its exact predecessor ID.
+  const hubFeatures=clone(replacementFeatures);
+  const journalEntry={id:'journal-A1',title:'Study Hub journal',date:'2026-11-29',content:'Durable entry'};
+  hubFeatures.journal.push(journalEntry);
+  const hubChanges=[{collection:'journal',id:'journal-A1',operation:'put',position:0,value:journalEntry}];
+  const hubCommit=await commitAndSync(loaded.api,queue,localStorage,ownerA,reviewedState,hubFeatures,hubChanges,false);
+  const hubOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(hubOutbox.ok,true);
+  assert.deepEqual(hubOutbox.operations.map(item=>item.operationId),[hubCommit.result.operation.operationId],
+    'the latest unattempted Study Hub save should safely supersede the earlier review snapshot');
+  assert.deepEqual(hubOutbox.operations[0].supersededOperationIds.slice().sort(),
+    [reviewCommit.result.operation.operationId,replacementCommit.result.operation.operationId].sort(),
+    'supersession lineage must retain both the direct predecessor and its earlier unattempted predecessor');
+  assert.equal(hubOutbox.operations[0].supersededOperationCount,2);
+  assert.equal(queue.getPending(localStorage,ownerA).operationId,hubCommit.result.operation.operationId,
+    'the legacy snapshot queue and versioned envelope must identify the same latest Study Hub save');
+  assert.equal(hubOutbox.operations[0].payload.featureState.journal[0].id,'journal-A1');
+
+  // Inject a transaction failure through the actual queue API. Snapshot,
+  // legacy queue and operation envelope must all roll back together.
+  const beforeFailure=await loaded.api.getWorkspace(ownerA);
+  const beforeFailureRevision=loaded.api.getStatus().revision;
+  const beforeFailureOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
+  const durableLegacyQueueBefore=native.getItem(queue.KEY);
+  const durableCardsBefore=native.getItem('nexus.fsrs.cards.v1');
+  const durableFsrsSettingsBefore=native.getItem('nexus.fsrs.settings.v1');
+  const failedState=clone(reviewedState);
+  failedState.topics[0].name='This write must roll back';
+  const failedChanges=[{collection:'topics',id:'topic-A',operation:'put',position:0,value:failedState.topics[0]}];
+  const failedStage=stageWorkspaceCommit(loaded.api,queue,localStorage,ownerA,
+    failedState,hubFeatures,failedChanges,false);
+  idb.failNextWrite=true;
+  await assert.rejects(failedStage.result.durablePromise,/Synthetic IndexedDB quota\/transaction failure/,
+    'the integrated queue commit must expose the failed atomic IndexedDB transaction');
+  const afterFailure=await loaded.api.getWorkspace(ownerA);
+  assert.deepEqual(afterFailure.state,beforeFailure.state,
+    'a failed integrated transaction must not publish a new owner-scoped snapshot');
+  assert.equal(afterFailure.workspaceRevision,beforeFailure.workspaceRevision,
+    'a failed integrated transaction must not advance the durable workspace revision');
+  assert.equal(loaded.api.getStatus().revision,beforeFailureRevision,
+    'a failed integrated transaction must not advance the IndexedDB commit revision');
+  const afterFailureOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.deepEqual(afterFailureOutbox.operations.map(item=>item.operationId),
+    beforeFailureOutbox.operations.map(item=>item.operationId),
+    'a failed integrated transaction must not create an orphan workspace-operation envelope');
+  assert.equal(native.getItem(queue.KEY),durableLegacyQueueBefore,
+    'a failed integrated transaction must not persist an orphan legacy snapshot queue update');
+  assert.equal(native.getItem('nexus.fsrs.cards.v1'),durableCardsBefore,
+    'a failed integrated transaction must not persist an orphan FSRS card-cache update');
+  assert.equal(native.getItem('nexus.fsrs.settings.v1'),durableFsrsSettingsBefore,
+    'a failed integrated transaction must not persist an orphan FSRS settings-cache update');
+  assert.equal(queue.getPending(localStorage,ownerA).payload.state.topics[0].name,'This write must roll back',
+    'the in-memory legacy queue may retain the retry candidate without claiming it was durable');
+  const retryResult=await loaded.api.flush();
+  assert.equal(retryResult.durable,true,'a failed local transaction must remain retryable');
+  const retrySync=await loaded.api.syncWorkspaceEntities(ownerA,failedChanges,{
+    trackerRoot:rootsFor(failedState,hubFeatures).trackerRoot,
+    featureRoot:rootsFor(failedState,hubFeatures).featureRoot,
+    trackerSnapshotJson:JSON.stringify(failedState),featureSnapshotJson:JSON.stringify(hubFeatures),
+    replace:false,durablePromise:Promise.resolve(retryResult)
+  });
+  assert.equal(retrySync.ownerId,ownerA);
+  const retryOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(retryOutbox.ok,true);
+  assert.equal(retryOutbox.operations.length,1);
+  assert.equal(retryOutbox.operations[0].payload.state.topics[0].name,'This write must roll back');
+  assert.deepEqual(JSON.parse(native.getItem('nexus.fsrs.cards.v1')),
+    Object.fromEntries(failedState.topics.filter(topic=>topic&&topic.fsrs).map(topic=>[String(topic.id),topic.fsrs])),
+    'the retry must commit the derived FSRS card cache with the tracker snapshot');
+  assert.deepEqual(JSON.parse(native.getItem('nexus.fsrs.settings.v1')),hubFeatures.fsrsSettings,
+    'the retry must commit FSRS settings with the Study Hub snapshot');
+  assert.deepEqual(retryOutbox.operations[0].supersededOperationIds.slice().sort(),
+    [hubCommit.result.operation.operationId,reviewCommit.result.operation.operationId,
+      replacementCommit.result.operation.operationId].sort(),
+    'a retry must preserve the full transitive supersession lineage');
+  assert.equal(retryOutbox.operations[0].supersededOperationCount,3);
+  const retryWorkspace=await loaded.api.getWorkspace(ownerA);
+  const retryProjection=await loaded.api.readWorkspaceEntities(ownerA);
+  assert.equal(retryOutbox.operations[0].workspaceRevision,retryWorkspace.workspaceRevision,
+    'the retried envelope must bind to the exact committed workspace revision');
+  assert.equal(retryOutbox.operations[0].generation,retryProjection.generation,
+    'the retried envelope must bind to the active owner generation');
+  assert.equal(queue.getPending(localStorage,ownerA).operationId,retryOutbox.operations[0].operationId,
+    'the legacy queue and retried versioned envelope must remain operation-identical');
+
+  // A→B→A account switching must reuse each owner's own projection and never
+  // force a normal replacement over a pending Delta outbox.
+  const stateB=makeState('topic-B','Initial B'),featuresB=makeFeatures();
+  const switchB=await switchOwner(loaded.api,localStorage,ownerB,stateB,featuresB);
+  assert.ok(switchB.projection&&switchB.projection.generation,'first-time B must establish its own projection');
+  const bState=clone(stateB);
+  bState.topics[0].name='B durable edit';
+  const bChanges=[{collection:'topics',id:'topic-B',operation:'put',position:0,value:bState.topics[0]}];
+  const bCommit=await commitAndSync(loaded.api,queue,localStorage,ownerB,bState,featuresB,bChanges,false);
+  const bRead=await loaded.api.readWorkspacePendingOperations(ownerB);
+  assert.equal(bRead.ok,true);
+  assert.deepEqual(bRead.operations.map(item=>item.operationId),[bCommit.result.operation.operationId],
+    'account B must read only its own integrated durable operation');
+
+  const returnA=await switchOwner(loaded.api,localStorage,ownerA,failedState,hubFeatures);
+  assert.ok(returnA.projection&&returnA.projection.generation,'B→A must reuse A’s owner-scoped projection');
+  const crossAccountRead=await loaded.api.readWorkspacePendingOperations(ownerB);
+  assert.equal(crossAccountRead.ok,false,'an inactive account must not read another session’s workspace outbox');
+  const aReturn=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(aReturn.ok,true);
+  const aReturnWorkspace=await loaded.api.getWorkspace(ownerA);
+  assert.ok(Number.isSafeInteger(Number(aReturn.operations[0].storageRevision))&&
+    Number(aReturn.operations[0].storageRevision)<=Number(aReturnWorkspace.revision),
+    'the operation must retain its original commit revision while the current owner row may be rewritten');
+  assert.deepEqual(aReturn.operations.map(item=>item.operationId),[retryOutbox.operations[0].operationId],
+    'returning to A must recover A’s own durable operation without B data');
+  const returnB=await switchOwner(loaded.api,localStorage,ownerB,bState,featuresB);
+  assert.ok(returnB.projection&&returnB.projection.generation,'A→B must reuse B’s separate projection');
+  const bReturn=await loaded.api.readWorkspacePendingOperations(ownerB);
+  assert.equal(bReturn.ok,true);
+  assert.deepEqual(bReturn.operations.map(item=>item.operationId),[bCommit.result.operation.operationId],
+    'returning to B must recover B’s separate owner-scoped operation');
+
+  // Account deletion must clear both the legacy owner queue and the separate
+  // workspace-operation namespace, while leaving account A's records intact.
+  queue.forgetAccount(localStorage,ownerB,[
+    {key:'recall.study.tracker.v1',value:null},
+    {key:'recall.study.features.v1',value:null},
+    {key:'nexus.fsrs.cards.v1',value:null},
+    {key:'nexus.fsrs.settings.v1',value:null}
+  ]);
+  await loaded.api.flush();
+  const deletedB=await loaded.api.deleteWorkspaceEntities(ownerB);
+  assert.equal(deletedB.workspaceOutboxRowsRemoved,1,
+    'account deletion must remove the separate workspace-operation outbox namespace');
+  assert.equal(queue.getPending(localStorage,ownerB),null,
+    'account deletion must remove the legacy pending snapshot queue for the deleted owner');
+  assert.equal(native.getItem('nexus.fsrs.cards.v1'),null,
+    'account deletion must remove the active account FSRS card cache');
+  assert.equal(native.getItem('nexus.fsrs.settings.v1'),null,
+    'account deletion must remove the active account FSRS settings cache');
+  const remainingBEnvelopes=Array.from(idb.databases.get('nexus-workspace-v1').stores.get('outbox').values())
+    .filter(item=>item&&item.kind==='workspace-operation'&&item.ownerId===ownerB);
+  assert.equal(remainingBEnvelopes.length,0,'deleted-account operation envelopes must be physically removed');
+  assert.equal(await loaded.api.getWorkspace(ownerB),null,'deleted account workspace snapshots must be removed');
+  const afterDeleteB=await loaded.api.readWorkspacePendingOperations(ownerB);
+  assert.equal(afterDeleteB.ok,false,'a deleted owner must remain fenced from workspace-outbox reads');
+  await switchOwner(loaded.api,localStorage,ownerA,failedState,hubFeatures);
+  const afterDeleteA=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(afterDeleteA.ok,true,'deleting B must not remove A’s durable operation');
+  assert.deepEqual(afterDeleteA.operations.map(item=>item.operationId),[retryOutbox.operations[0].operationId]);
+
+  // Cursor and generation checks are owner-bound. A stale cursor or stale
+  // envelope generation must block reads rather than being silently replayed.
+  const initializedCursor=await loaded.api.initializeWorkspaceEntityDeltaCursor(
+    ownerA,0,'dla10b-integrated-baseline',true);
+  assert.equal(initializedCursor.ok,true);
+  const cursorBoundRead=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(cursorBoundRead.ok,true);
+  assert.equal(cursorBoundRead.cursor.generation,afterDeleteA.operations[0].generation);
+  const migrationMeta=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta');
+  // A verified recovery commit atomically advances this snapshot fence together
+  // with the new generation/cursor. Model that committed state before testing the
+  // separate safe rebind of an unattempted workspace-operation envelope.
+  const durableWorkspaceA=await loaded.api.getWorkspace(ownerA);
+  const manifestEntry=Array.from(migrationMeta.entries()).find(([,value])=>
+    value&&value.ownerId===ownerA&&value.status==='ready');
+  assert.ok(manifestEntry,'the active owner manifest must exist for the recovery fence setup');
+  migrationMeta.set(manifestEntry[0],{...manifestEntry[1],
+    sourceWorkspaceSnapshotRevision:Number(durableWorkspaceA.revision)});
+  const cursorRecord=initializedCursor.cursor;
+  migrationMeta.set(cursorRecord.key,{...cursorRecord,generation:'stale-dla10b-generation'});
+  const staleCursorRead=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(staleCursorRead.ok,false);
+  assert.equal(staleCursorRead.reason,'workspace_outbox_cursor_mismatch');
+  migrationMeta.set(cursorRecord.key,cursorRecord);
+  const outboxRows=idb.databases.get('nexus-workspace-v1').stores.get('outbox');
+  const aEnvelope=afterDeleteA.operations[0];
+  const aEnvelopeKey='workspace-operation-outbox:'+encodeURIComponent(ownerA)+':'+aEnvelope.operationId;
+  outboxRows.set(aEnvelopeKey,{...outboxRows.get(aEnvelopeKey),generation:'stale-dla10b-generation'});
+  idb.sortedKeys.delete(outboxRows);
+  const staleGenerationRead=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(staleGenerationRead.ok,false);
+  assert.equal(staleGenerationRead.reason,'workspace_outbox_generation_mismatch');
+  const projectionBeforeRebind=await loaded.api.waitForWorkspaceEntitySync(ownerA);
+  assert.equal(projectionBeforeRebind.ok,true,
+    'the projection must be current before testing pending-operation generation rebinding: '+JSON.stringify(projectionBeforeRebind));
+  const reboundOperations=await loaded.api.bindWorkspacePendingOperations(ownerA);
+  assert.equal(reboundOperations.ok,true,
+    'an unattempted, dependency-safe workspace operation must be re-bound after a verified generation replacement: '+JSON.stringify(reboundOperations));
+  assert.equal(reboundOperations.boundCount,1,
+    'generation recovery must rebind the one safe pending workspace operation');
+  const reboundRead=await loaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(reboundRead.ok,true,
+    'the rebound workspace operation must become readable against the verified active generation');
+  assert.equal(reboundRead.operations[0].generation,initializedCursor.cursor.generation,
+    'the rebound operation must reference the active generation');
+  retryOutbox.operations[0].generation=reboundRead.operations[0].generation;
+  retryOutbox.operations[0].requestHash=reboundRead.operations[0].requestHash;
+  idb.sortedKeys.delete(outboxRows);
+
+  // Reload must reconstruct both the legacy queue and the versioned envelope
+  // from durable storage; neither may depend on the old page's in-memory state.
+  const reloaded=loadApi(makeWindow(native,idb));
+  assert.equal(await reloaded.api.bootstrap(),true,'the integrated workspace and outbox must survive browser reload');
+  const reloadedQueue=loadQueueStack(reloaded.context);
+  const reloadedStorage=reloaded.context.window.localStorage;
+  const getReloadedOutboxRows=()=>idb.databases.get('nexus-workspace-v1').stores.get('outbox');
+  const afterReload=await reloaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(afterReload.ok,true);
+  assert.deepEqual(afterReload.operations.map(item=>item.operationId),[retryOutbox.operations[0].operationId]);
+  assert.equal(reloadedQueue.getPending(reloaded.context.window.localStorage,ownerA).operationId,
+    retryOutbox.operations[0].operationId,'legacy snapshot compatibility must survive reload');
+  const beforeOperationAcknowledgement=await reloaded.api.getWorkspace(ownerA);
+  assert.ok(Number.isSafeInteger(Number(afterReload.operations[0].storageRevision))&&
+    Number(afterReload.operations[0].storageRevision)<=Number(beforeOperationAcknowledgement.revision),
+    'the original operation commit revision must remain valid after a later identical workspace-row commit');
+  const refusedAcknowledgement=await reloaded.api.acknowledgeWorkspacePendingOperations(ownerA,{
+    mode:'snapshot',workspaceRevision:beforeOperationAcknowledgement.workspaceRevision,
+    storageRevision:beforeOperationAcknowledgement.revision,
+    latestOperationId:retryOutbox.operations[0].operationId,
+    latestRequestHash:retryOutbox.operations[0].requestHash,
+    latestSequence:retryOutbox.operations[0].sequence,
+    snapshotUpdatedAt:'unverified-snapshot'
+  });
+  assert.equal(refusedAcknowledgement.ok,false,
+    'a durable workspace operation must never be acknowledged without verified remote read-back');
+  assert.equal(refusedAcknowledgement.reason,'workspace_outbox_remote_delivery_unverified');
+  const staleRevisionAcknowledgement=await reloaded.api.acknowledgeWorkspacePendingOperations(ownerA,{
+    mode:'snapshot',workspaceRevision:beforeOperationAcknowledgement.workspaceRevision,
+    storageRevision:beforeOperationAcknowledgement.revision+1,
+    latestOperationId:retryOutbox.operations[0].operationId,
+    latestRequestHash:retryOutbox.operations[0].requestHash,
+    latestSequence:retryOutbox.operations[0].sequence,
+    snapshotUpdatedAt:'verified-snapshot',remoteReadbackVerified:true,localWorkspaceMatched:true
+  });
+  assert.equal(staleRevisionAcknowledgement.ok,false,
+    'a concurrent workspace commit must fence an older snapshot delivery acknowledgement');
+  assert.equal(staleRevisionAcknowledgement.reason,'workspace_outbox_workspace_changed');
+  const verifiedAcknowledgement=await reloaded.api.acknowledgeWorkspacePendingOperations(ownerA,{
+    mode:'snapshot',workspaceRevision:beforeOperationAcknowledgement.workspaceRevision,
+    storageRevision:beforeOperationAcknowledgement.revision,
+    latestOperationId:retryOutbox.operations[0].operationId,
+    latestRequestHash:retryOutbox.operations[0].requestHash,
+    latestSequence:retryOutbox.operations[0].sequence,
+    snapshotUpdatedAt:'verified-snapshot-readback',remoteReadbackVerified:true,localWorkspaceMatched:true
+  });
+  assert.equal(verifiedAcknowledgement.ok,true,
+    'a verified snapshot should atomically acknowledge the exact latest workspace operation');
+  assert.equal(verifiedAcknowledgement.acknowledgedCount,1);
+  const acknowledgedOperations=await reloaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(acknowledgedOperations.ok,true);
+  assert.equal(acknowledgedOperations.operations.length,0,
+    'acknowledged operations must leave the pending read path after durable commit');
+  const acknowledgedRow=getReloadedOutboxRows().get('workspace-operation-outbox:'+encodeURIComponent(ownerA)+':'+retryOutbox.operations[0].operationId);
+  assert.equal(acknowledgedRow.deliveryState,'acknowledged');
+  assert.equal(acknowledgedRow.acknowledgement.mode,'snapshot');
+  assert.equal(acknowledgedRow.acknowledgement.requestHash,retryOutbox.operations[0].requestHash);
+
+  // Run the supported-save matrix before the intentional queue-overflow rejection.
+  // The overflow test is the final write in this Fake IndexedDB fixture because its
+  // fail-closed 101st operation deliberately leaves a retry candidate in memory.
+  // DLA-10B save-path matrix: the UI's topic edits, Study Hub writes, imports,
+  // Undo/reset replacements and supported bulk deltas must all resolve to the same
+  // owner-scoped snapshot + legacy queue + versioned envelope transaction.
+  const pathState=makeState('topic-D','Save-path baseline'),pathFeatures=makeFeatures();
+  await switchOwner(reloaded.api,reloadedStorage,ownerD,pathState,pathFeatures);
+  const assertSavePath=async(label,staged,state,features,expectedChanges,replace)=>{
+    const pending=reloadedQueue.getPending(reloadedStorage,ownerD);
+    const outbox=await reloaded.api.readWorkspacePendingOperations(ownerD);
+    const workspace=await reloaded.api.getWorkspace(ownerD);
+    const projection=await reloaded.api.readWorkspaceEntities(ownerD);
+    // Read the persisted manifest directly: a deliberately blocked replacement
+    // must not expose a stale projection through readWorkspaceEntities(), but its
+    // operation envelope must still be bound to the last committed owner generation.
+    const manifest=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta')
+      .get('workspace-entities:'+encodeURIComponent(ownerD));
+    assert.ok(manifest&&manifest.ownerId===ownerD&&typeof manifest.activeGeneration==='string'&&manifest.activeGeneration,
+      label+' must retain the owner-bound durable projection manifest');
+    const rawOperations=Array.from(getReloadedOutboxRows().values())
+      .filter(row=>row&&row.kind==='workspace-operation'&&row.ownerId===ownerD&&row.deliveryState!=='acknowledged');
+    assert.equal(rawOperations.length,1,label+' must retain exactly one unresolved latest durable operation envelope');
+    const operation=rawOperations[0];
+    if(staged.projectionSyncBlocked){
+      assert.equal(staged.syncError.code,'NEXUS_PENDING_OUTBOX_REQUIRES_RECOVERY',
+        label+' may defer only the explicit DLA-09 pending-outbox recovery guard');
+      assert.equal(outbox.ok,false,label+' must not expose a stale projection as replayable');
+      assert.equal(outbox.reason,'workspace_outbox_projection_stale',
+        label+' must remain fenced until the protected recovery path makes the projection current');
+      assert.equal(outbox.operations.length,1,label+' must retain the blocked operation for later recovery');
+      assert.equal(outbox.operations[0].operationId,operation.operationId,
+        label+' fail-closed read must identify the exact retained envelope');
+    }else{
+      assert.equal(outbox.ok,true,label+' must expose its durable owner-scoped operation outbox');
+      assert.equal(outbox.operations.length,1,label+' must leave one unresolved latest operation');
+      assert.equal(outbox.operations[0].operationId,operation.operationId,
+        label+' readable outbox must identify the exact retained envelope');
+    }
+    assert.equal(operation.operationId,staged.result.operation.operationId,label+' operation ID must be stable across the commit result and outbox');
+    assert.equal(pending?.operationId,operation.operationId,label+' legacy snapshot queue must identify the same accepted save');
+    assert.equal(pending?.ownerUserId,ownerD,label+' legacy snapshot queue must remain owner-scoped');
+    assert.equal(operation.ownerId,ownerD,label+' versioned envelope must remain owner-scoped');
+    assert.equal(Boolean(operation.replaceEntities),replace,label+' must preserve the expected delta/replacement mode');
+    assert.equal(operation.recordVersion,1,label+' must retain the versioned envelope record schema');
+    assert.equal(operation.protocolVersion,1,label+' must retain the versioned operation protocol');
+    assert.match(operation.requestHash||'',/^[a-f0-9]{64}$/,label+' must retain a stable request hash');
+    assert.equal(operation.workspaceRevision,workspace.workspaceRevision,label+' envelope must bind to the committed workspace revision');
+    assert.equal(operation.generation,manifest.activeGeneration,label+' envelope must bind to the last committed owner projection generation');
+    if(staged.projectionSyncBlocked){
+      assert.equal(projection,null,label+' must not expose a stale projection while protected outbox recovery is pending');
+    }else{
+      assert.ok(projection&&projection.generation,label+' must expose a readable verified projection');
+      assert.equal(projection.generation,manifest.activeGeneration,label+' readable projection must match the durable manifest generation');
+    }
+    assert.equal(operation.deliveryState,'pending',label+' must remain pending rather than being falsely acknowledged while projection recovery is blocked');
+    const normalizeJson=value=>JSON.parse(JSON.stringify(value));
+    assert.deepEqual(normalizeJson(workspace.state),normalizeJson(operation.payload.state),label+' workspace snapshot and operation envelope must commit the same normalized tracker state');
+    assert.deepEqual(normalizeJson(workspace.featureState),normalizeJson(operation.payload.featureState),label+' workspace snapshot and operation envelope must commit the same normalized Study Hub state');
+    assert.deepEqual(normalizeJson(pending.payload.state),normalizeJson(operation.payload.state),label+' legacy snapshot queue and versioned envelope must carry the exact same tracker snapshot');
+    assert.deepEqual(normalizeJson(pending.payload.featureState),normalizeJson(operation.payload.featureState),label+' legacy snapshot queue and versioned envelope must carry the exact same Study Hub snapshot');
+    for(const expectedTopic of state.topics||[]){
+      const savedTopic=operation.payload.state.topics.find(topic=>topic.id===expectedTopic.id);
+      assert.ok(savedTopic,label+' must retain topic '+expectedTopic.id);
+      assert.equal(savedTopic.name,expectedTopic.name,label+' must retain the topic name for '+expectedTopic.id);
+      if(Object.prototype.hasOwnProperty.call(expectedTopic,'notes'))assert.equal(savedTopic.notes||'',expectedTopic.notes||'',label+' must retain topic notes for '+expectedTopic.id);
+    }
+    for(const collection of ['papers','journal','studyLogs','goals'])for(const expectedItem of features[collection]||[]){
+      assert.ok((operation.payload.featureState[collection]||[]).some(item=>item.id===expectedItem.id),
+        label+' must retain Study Hub '+collection+' item '+expectedItem.id);
+    }
+    if(expectedChanges)assert.deepEqual(normalizeJson(operation.changes.map(change=>change.collection+':'+change.id+':'+change.operation)),expectedChanges,
+      label+' must publish the exact bounded entity-change set in its one operation envelope');
+    return operation;
+  };
+
+  const topicEditState=clone(pathState);
+  topicEditState.topics[0].notes='DLA-10B durable topic edit';
+  const topicEdit=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,topicEditState,pathFeatures,[
+    {collection:'topics',id:'topic-D',operation:'put',position:0,value:topicEditState.topics[0]}
+  ],false);
+  await assertSavePath('topic edit',topicEdit,topicEditState,pathFeatures,['topics:topic-D:put'],false);
+
+  const savePathHubFeatures=clone(pathFeatures);
+  const savePathHubPaper={id:'paper-D1',name:'Study Hub durable paper',subjectId:'subject-topic-D',kind:'practice',
+    date:'2026-11-29',score:80,maxScore:100,duration:45,errorCount:2,weakAreas:'valuation',notes:'Atomic Study Hub save'};
+  savePathHubFeatures.papers.push(savePathHubPaper);
+  const savePathHubSave=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,topicEditState,savePathHubFeatures,[
+    {collection:'papers',id:'paper-D1',operation:'put',position:0,value:savePathHubPaper}
+  ],false);
+  await assertSavePath('Study Hub paper',savePathHubSave,topicEditState,savePathHubFeatures,['papers:paper-D1:put'],false);
+
+  const csvImportedState=clone(topicEditState);
+  csvImportedState.topics.push({id:'topic-D-csv',subjectId:'subject-topic-D',name:'CSV imported topic',notes:'Imported row',
+    custom:true,createdAt:'2026-11-29',lastReviewed:'',lastRating:null,dueDate:'',intervalDays:0,reviewCount:0,
+    streak:0,lapses:0,archived:false});
+  const csvImport=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,csvImportedState,savePathHubFeatures,null,true);
+  await assertSavePath('CSV import replacement',csvImport,csvImportedState,savePathHubFeatures,null,true);
+
+  const jsonRestoredState=clone(csvImportedState);
+  jsonRestoredState.topics[0].name='JSON restored topic';
+  const jsonRestoredFeatures=clone(savePathHubFeatures);
+  jsonRestoredFeatures.journal.push({id:'journal-D-restore',title:'Restored journal',date:'2026-11-29',content:'Backup restore'});
+  const jsonRestore=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,jsonRestoredState,jsonRestoredFeatures,null,true,
+    {archivePending:true,reason:'manual-restore-replace'});
+  await assertSavePath('JSON backup restore',jsonRestore,jsonRestoredState,jsonRestoredFeatures,null,true);
+
+  const undoState=clone(csvImportedState);
+  const undoSave=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,undoState,savePathHubFeatures,null,true);
+  await assertSavePath('Undo replacement',undoSave,undoState,savePathHubFeatures,null,true);
+
+  const resetState=makeState('topic-D-reset','Reset placeholder');
+  resetState.topics=[];resetState.history=[];resetState.exams=[];
+  const resetFeatures=makeFeatures();
+  const resetSave=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,resetState,resetFeatures,null,true,
+    {archivePending:true,reason:'manual-reset'});
+  const resetOperation=await assertSavePath('workspace reset',resetSave,resetState,resetFeatures,null,true);
+  assert.equal(resetOperation.payload.state.topics.length,0,'reset must commit the empty topic workspace');
+  assert.equal(resetOperation.payload.state.history.length,0,'reset must commit empty review history');
+
+  const bulkState=makeState('topic-D-bulk','Bulk topic A');
+  bulkState.topics.push({id:'topic-D-bulk-2',subjectId:'subject-topic-D-bulk',name:'Bulk topic B',notes:'',
+    reviewCount:0,streak:0,lapses:0,dueDate:'',archived:false});
+  bulkState.history.push({id:'history-D-bulk',topicId:'topic-D-bulk-2',rating:4,reviewedAt:'2026-11-29',
+    intervalDays:7,dueDate:'2026-12-06',note:'Bulk deletion dependency'});
+  const bulkSeed=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,bulkState,resetFeatures,null,true);
+  await assertSavePath('bulk baseline',bulkSeed,bulkState,resetFeatures,null,true);
+
+  const bulkUpdatedState=clone(bulkState);
+  bulkUpdatedState.topics[0].dueDate='2026-11-30';
+  bulkUpdatedState.topics[1].dueDate='2026-12-01';
+  const bulkUpdate=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,bulkUpdatedState,resetFeatures,[
+    {collection:'topics',id:'topic-D-bulk',operation:'put',position:0,value:bulkUpdatedState.topics[0]},
+    {collection:'topics',id:'topic-D-bulk-2',operation:'put',position:1,value:bulkUpdatedState.topics[1]}
+  ],false);
+  await assertSavePath('bulk topic update',bulkUpdate,bulkUpdatedState,resetFeatures,
+    ['topics:topic-D-bulk:put','topics:topic-D-bulk-2:put'],false);
+
+  const bulkDeletedState=clone(bulkUpdatedState);
+  bulkDeletedState.topics=bulkDeletedState.topics.filter(topic=>topic.id!=='topic-D-bulk-2');
+  bulkDeletedState.history=bulkDeletedState.history.filter(entry=>entry.id!=='history-D-bulk');
+  const bulkDelete=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,bulkDeletedState,resetFeatures,[
+    {collection:'topics',id:'topic-D-bulk-2',operation:'delete'},
+    {collection:'history',id:'history-D-bulk',operation:'delete'}
+  ],false);
+  await assertSavePath('bulk topic/history delete',bulkDelete,bulkDeletedState,resetFeatures,
+    ['topics:topic-D-bulk-2:delete','history:history-D-bulk:delete'],false);
+  console.log('DLA-10B save-path matrix passed: topic edit, review/history pair, Study Hub, CSV/JSON imports, Undo, reset, bulk update/delete, and exact snapshot/queue/envelope binding.');
+
+  // Exercise the hard 100-operation bound and dependency closure. A pending
+  // predecessor referenced by an attempted operation must not be discarded.
+  const stateC=makeState('topic-C','C0'),featuresC=makeFeatures();
+  const switchC=await switchOwner(reloaded.api,reloadedStorage,ownerC,stateC,featuresC);
+  assert.ok(switchC.projection&&switchC.projection.generation);
+  const c1State=clone(stateC);c1State.topics[0].name='C1';
+  const c1=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerC,c1State,featuresC,[
+    {collection:'topics',id:'topic-C',operation:'put',position:0,value:c1State.topics[0]}
+  ],false);
+  const c1Key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c1.result.operation.operationId;
+  const c1Envelope=clone(getReloadedOutboxRows().get(c1Key));
+  assert.ok(c1Envelope,'the first bounded-queue operation must be durable');
+  getReloadedOutboxRows().set(c1Envelope.key,{...c1Envelope,deliveryState:'in_flight',attemptCount:1});
+  idb.sortedKeys.delete(getReloadedOutboxRows());
+  const c2State=clone(c1State);c2State.topics[0].name='C2';
+  const c2=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerC,c2State,featuresC,[
+    {collection:'topics',id:'topic-C',operation:'put',position:0,value:c2State.topics[0]}
+  ],false);
+  const c2Key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c2.result.operation.operationId;
+  const c2Envelope=clone(getReloadedOutboxRows().get(c2Key));
+  assert.ok(c2Envelope,'the second bounded-queue operation must be durable');
+  assert.deepEqual(c2Envelope.dependsOn,[c1.result.operation.operationId],
+    'a new operation must depend on the earlier attempted operation rather than superseding it');
+  getReloadedOutboxRows().set(c2Envelope.key,{...c2Envelope,deliveryState:'in_flight',attemptCount:1});
+  idb.sortedKeys.delete(getReloadedOutboxRows());
+  let previousState=c2State;
+  const commitCWithoutProjectionSync=async state=>{
+    const staged=stageWorkspaceCommit(reloaded.api,reloadedQueue,reloadedStorage,ownerC,state,featuresC,[
+      {collection:'topics',id:'topic-C',operation:'put',position:0,value:state.topics[0]}
+    ],false);
+    await staged.result.durablePromise;
+    return staged.result;
+  };
+  const c3State=clone(previousState);c3State.topics[0].name='C3';
+  const c3=await commitCWithoutProjectionSync(c3State);
+  const c3Envelope=getReloadedOutboxRows().get('workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c3.operation.operationId);
+  assert.ok(c3Envelope);
+  assert.deepEqual(c3Envelope.dependsOn.slice().sort(),
+    [c1.result.operation.operationId,c2.result.operation.operationId].sort(),
+    'the full dependency closure, including a pending predecessor of an attempted operation, must be retained');
+  getReloadedOutboxRows().set(c3Envelope.key,{...c3Envelope,deliveryState:'in_flight',attemptCount:1});
+  idb.sortedKeys.delete(getReloadedOutboxRows());
+  previousState=c3State;
+  for(let sequence=4;sequence<=100;sequence++){
+    const next=clone(previousState);next.topics[0].name='C'+sequence;
+    const result=await commitCWithoutProjectionSync(next);
+    const key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+result.operation.operationId;
+    const row=getReloadedOutboxRows().get(key);
+    assert.ok(row,'every operation up to the hard queue bound must be persisted');
+    getReloadedOutboxRows().set(key,{...row,deliveryState:'in_flight',attemptCount:1});
+    idb.sortedKeys.delete(getReloadedOutboxRows());
+    previousState=next;
+  }
+  const capRows=Array.from(getReloadedOutboxRows().values()).filter(item=>item&&item.kind==='workspace-operation'&&item.ownerId===ownerC);
+  assert.equal(capRows.length,100,'the workspace operation queue must never exceed 100 unresolved operations');
+  const overflowState=clone(previousState);overflowState.topics[0].name='C101 must not commit';
+  const overflow=stageWorkspaceCommit(reloaded.api,reloadedQueue,reloadedStorage,ownerC,overflowState,featuresC,[
+    {collection:'topics',id:'topic-C',operation:'put',position:0,value:overflowState.topics[0]}
+  ],false);
+  await assert.rejects(overflow.result.durablePromise,/transaction|abort/i,
+    'a save that would exceed the protected dependency bound must fail closed');
+  const afterOverflow=await reloaded.api.getWorkspace(ownerC);
+  assert.equal(afterOverflow.state.topics[0].name,previousState.topics[0].name,
+    'queue-bound failure must roll back the new workspace snapshot');
+  const afterOverflowRows=Array.from(getReloadedOutboxRows().values()).filter(item=>item&&item.kind==='workspace-operation'&&item.ownerId===ownerC);
+  assert.equal(afterOverflowRows.length,100,'queue-bound failure must preserve every existing operation');
+  assert.ok(afterOverflowRows.some(item=>item.operationId===c1.result.operation.operationId),
+    'an unattempted dependency must not be discarded');
+  assert.ok(afterOverflowRows.some(item=>item.operationId===c2.result.operation.operationId),
+    'an attempted operation must not be discarded');
+
+  console.log('DLA-10B integrated durable saves, all supported app save paths, generation/cursor fencing, rollback, reload, A-B-A, deletion, dependency closure, and queue-bound regressions passed.');
+}
+
+
+// DLA-10D: startup must not scan every entity row before auth resolution. A Delta
+// transaction marks a possibly stale compatibility snapshot atomically; only the
+// authenticated target owner can recover that generation, and the isolation guard
+// remains locked until the exact snapshot commit clears its marker.
+{
+  const ownerA='dla10d-active-owner-a',ownerB='dla10d-returning-owner-b';
+  const stateFor=(owner,name)=>({
+    schema:3,streams:[{id:'stream-'+owner,name:'Commerce'}],
+    subjects:[{id:'subject-'+owner,streamId:'stream-'+owner,name:'Accounting'}],
+    topics:[{id:'topic-'+owner,subjectId:'subject-'+owner,name}],
+    history:[],exams:[],settings:{}
+  });
+  const featuresFor=()=>({version:1,journal:[],papers:[],goals:[],studyLogs:[]});
+  const stateA=stateFor(ownerA,'Account A topic'),featuresA=featuresFor();
+  const stateB=stateFor(ownerB,'Account B original topic'),featuresB=featuresFor();
+  const native=new MemoryStorage([
+    ['recall.study.tracker.v1',JSON.stringify(stateA)],
+    ['recall.study.features.v1',JSON.stringify(featuresA)],
+    ['nexus.cloud.last-user-id',ownerA]
+  ]);
+  const idb=new FakeIndexedDB();
+  const first=loadApi(makeWindow(native,idb));
+  assert.equal(await first.api.bootstrap(),true,'DLA-10D storage fixture should bootstrap');
+  await first.api.migrateWorkspaceEntities(ownerA,stateA,featuresA,
+    {expectedRevision:first.api.getStatus().revision});
+  await first.api.commitLocalStorageEntries([
+    {key:'nexus.cloud.last-user-id',value:ownerB},
+    {key:'recall.study.tracker.v1',value:JSON.stringify(stateB)},
+    {key:'recall.study.features.v1',value:JSON.stringify(featuresB)}
+  ],{workspaceOperations:[]});
+  await first.api.migrateWorkspaceEntities(ownerB,stateB,featuresB,
+    {expectedRevision:first.api.getStatus().revision});
+  const cursorReady=await first.api.initializeWorkspaceEntityDeltaCursor(
+    ownerB,0,'dla10d-account-b-snapshot',true);
+  assert.equal(cursorReady.ok,true,'the target account should have a verified Delta cursor');
+
+  let failAfterDeltaCommit=false;
+  idb.onWriteTransactionComplete=storeNames=>{
+    if(!failAfterDeltaCommit&&storeNames.includes('workspaces')&&
+       storeNames.includes('migrationMeta')&&storeNames.includes('outbox')){
+      failAfterDeltaCommit=true;
+      idb.failNextWrite=true;
+    }
+  };
+  const deltaResult=await first.api.applyWorkspaceEntityDeltaGroup(ownerB,{
+    revision:1,operation_id:'dla10d-remote-topic-update',
+    changes:[{collection:'topics',id:'topic-'+ownerB,operation:'put',position:0,
+      value:{id:'topic-'+ownerB,subjectId:'subject-'+ownerB,name:'Account B recovered topic'}}]
+  },0,1);
+  idb.onWriteTransactionComplete=null;
+  assert.equal(failAfterDeltaCommit,true,'the crash fixture must fail after the Delta transaction commits');
+  assert.equal(deltaResult.ok,false,'compatibility refresh failure must not be reported as a completed Delta apply');
+  assert.equal(deltaResult.reason,'compatibility_snapshot_refresh_failed');
+  const db=idb.databases.get('nexus-workspace-v1');
+  const markerKey='workspace-entity-compatibility-hydration:'+encodeURIComponent(ownerB);
+  const marker=db.stores.get('migrationMeta').get(markerKey);
+  assert.ok(marker&&marker.ownerId===ownerB&&marker.generation,
+    'the atomic Delta commit must leave an owner/generation recovery marker');
+  assert.equal(first.context.window.NexusWorkspaceHydrationPending,true,
+    'a failed compatibility refresh must lock the stale current account');
+  assert.equal((await first.api.getWorkspace(ownerB)).state.topics[0].name,'Account B original topic',
+    'a failed compatibility write must leave the old compatibility snapshot detectable');
+
+  const cachedA=await first.api.getWorkspace(ownerA);
+  await first.api.commitLocalStorageEntries([
+    {key:'nexus.cloud.last-user-id',value:ownerA},
+    {key:'recall.study.tracker.v1',value:JSON.stringify(cachedA.state)},
+    {key:'recall.study.features.v1',value:JSON.stringify(cachedA.featureState)}
+  ],{workspaceOperations:[]});
+  assert.equal(first.context.window.NexusWorkspaceHydrationPending,false,
+    'switching to an account without a pending marker must release the owner-specific startup lock');
+  assert.equal(await first.api.readWorkspaceEntities(ownerB),null,
+    'the inactive account projection must remain inaccessible through the ordinary reader');
+
+  idb.rangeQueries=[];
+  const reloaded=loadApi(makeWindow(native,idb));
+  assert.equal(await reloaded.api.bootstrap(),true,'reload should initialize from the local owner snapshot');
+  assert.equal(reloaded.context.window.NexusWorkspaceHydrationPending,false,
+    'an inactive account marker must not lock the active account workspace');
+  assert.equal(idb.rangeQueries.filter(query=>query.store==='workspaces').length,0,
+    'ordinary durable-storage bootstrap must not scan paged entity records before auth resolves the target owner');
+
+  const recovery=await reloaded.api.recoverPendingWorkspaceCompatibility(ownerB);
+  assert.equal(recovery.ok,true,'authenticated recovery should verify the pending target generation');
+  assert.equal(recovery.pending,true);
+  assert.equal(recovery.state.topics[0].name,'Account B recovered topic',
+    'recovery must return the Delta-committed target account rather than its stale JSON snapshot');
+  assert.equal(await reloaded.api.readWorkspaceEntities(ownerB),null,
+    'the regular entity reader must still hide the other account while A is active');
+
+  // Selecting B with its old snapshot must retain the isolation lock until the exact
+  // generation proof replaces it, even though the authenticated account now matches.
+  await reloaded.api.commitLocalStorageEntries([
+    {key:'nexus.cloud.last-user-id',value:ownerB},
+    {key:'recall.study.tracker.v1',value:JSON.stringify(stateB)},
+    {key:'recall.study.features.v1',value:JSON.stringify(featuresB)}
+  ],{workspaceOperations:[]});
+  assert.equal(reloaded.context.window.NexusWorkspaceHydrationPending,true,
+    'the same-account stale snapshot must remain hidden while its entity generation is recovered');
+  assert.equal((await reloaded.api.readWorkspaceEntities(ownerB)).state.topics[0].name,
+    'Account B recovered topic',
+    'the active account may read its own verified projection during recovery');
+  const trackerJson=JSON.stringify(recovery.state),featureJson=JSON.stringify(recovery.featureState);
+  await reloaded.api.commitLocalStorageEntries([
+    {key:'nexus.cloud.last-user-id',value:ownerB},
+    {key:'recall.study.tracker.v1',value:trackerJson},
+    {key:'recall.study.features.v1',value:featureJson}
+  ],{workspaceHydrationRecovery:{
+    ...recovery.proof,trackerSnapshotJson:trackerJson,featureSnapshotJson:featureJson
+  }});
+  assert.equal(db.stores.get('migrationMeta').get(markerKey),undefined,
+    'the exact recovery proof must clear the pending marker in the snapshot transaction');
+  assert.equal(reloaded.context.window.NexusWorkspaceHydrationPending,false,
+    'the isolation lock may clear only after the durable snapshot transaction succeeds');
+  const restoredB=await reloaded.api.getWorkspace(ownerB);
+  assert.equal(restoredB.ownerId,ownerB);
+  assert.equal(restoredB.state.topics[0].name,'Account B recovered topic');
+  const projectionReady=await reloaded.api.getWorkspaceEntityProjectionReadiness(ownerB);
+  assert.equal(projectionReady.ready,true,
+    'snapshot recovery must preserve the workspace revision and keep the entity generation current');
+  const bootstrapSource=readFileSync(resolve(root,'nexus-app-bootstrap.js'),'utf8');
+  assert.match(bootstrapSource,/NexusStorage\.bootstrap\(\)/);
+  assert.doesNotMatch(bootstrapSource,/hydrateEntities:\s*true/);
+  const cloudSource=readFileSync(resolve(root,'cloud-sync.js'),'utf8');
+  assert.match(cloudSource,/recoverPendingWorkspaceCompatibility/);
+  assert.match(cloudSource,/workspaceHydrationRecovery/);
+  const guardSource=readFileSync(resolve(root,'workspace-isolation-guard.js'),'utf8');
+  assert.match(guardSource,/NexusWorkspaceHydrationPending/);
+  assert.match(guardSource,/nexus:workspace-hydration-resolved/);
+  console.log('DLA-10D instant startup, crash recovery, and A-B account-isolation regressions passed.');
+}

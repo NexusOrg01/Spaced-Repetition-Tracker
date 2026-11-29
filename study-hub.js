@@ -5,7 +5,7 @@
   const hubEl=id=>document.getElementById(id);
   const freshFeatureState=()=>({version:1,fsrsSettings:window.NexusFSRS&&typeof window.NexusFSRS.settings==='function'?window.NexusFSRS.settings():{request_retention:0.9,maximum_interval:120,enable_fuzz:false,w:null},settings:{dailyMinutes:90,sessionMinutes:25,scheduler:'classic',weeklyReviewGoal:100,backlogDays:7,reminders:false,reminderTime:'08:00',maxInterval:120,finalRevision:false,workloadDays:7},syllabusTargets:{},taskChecks:{},journal:[],papers:[],goals:[],studyLogs:[],selectedTopicIds:[],lastBackupAt:'',lastReminderAt:'',focusStartedAt:null,focusActualStartedAt:null,focusPausedAt:null,focusTopicId:'',focusSubjectId:''});
   function loadFeatureState(){try{const x=JSON.parse(localStorage.getItem(FEATURE_KEY)||'null');if(!x||typeof x!=='object'||Array.isArray(x))return freshFeatureState();const d=freshFeatureState(),focus=window.NexusBackupRestoreUtils.sanitizeFocusState(x);return {...d,...x,settings:{...d.settings,...(x.settings&&typeof x.settings==='object'&&!Array.isArray(x.settings)?x.settings:{})},syllabusTargets:x.syllabusTargets&&typeof x.syllabusTargets==='object'&&!Array.isArray(x.syllabusTargets)?x.syllabusTargets:{},taskChecks:x.taskChecks&&typeof x.taskChecks==='object'&&!Array.isArray(x.taskChecks)?x.taskChecks:{},journal:Array.isArray(x.journal)?x.journal:[],papers:Array.isArray(x.papers)?x.papers:[],goals:Array.isArray(x.goals)?x.goals:[],studyLogs:Array.isArray(x.studyLogs)?x.studyLogs:[],selectedTopicIds:Array.isArray(x.selectedTopicIds)?x.selectedTopicIds:[],...focus};}catch(e){console.warn('Study Hub data could not be read',e);return freshFeatureState();}}
-  let fsState=loadFeatureState();if(window.NexusFSRS&&typeof window.NexusFSRS.setSettings==='function'&&fsState.fsrsSettings)window.NexusFSRS.setSettings(fsState.fsrsSettings,{syncFeature:false,persist:true});let hubTab='planner';let focusTimer=null,studyLogHistoryLimit=100;let focusStart=fsState.focusStartedAt?new Date(fsState.focusStartedAt).getTime():null;let focusPausedAt=fsState.focusPausedAt?new Date(fsState.focusPausedAt).getTime():null;let focusTopicId=fsState.focusTopicId||'';let focusSubjectId=fsState.focusSubjectId||'';
+  let fsState=loadFeatureState();if(window.NexusFSRS&&typeof window.NexusFSRS.setSettings==='function'&&fsState.fsrsSettings)window.NexusFSRS.setSettings(fsState.fsrsSettings,{syncFeature:false,persist:false});let hubTab='planner';let focusTimer=null,studyLogHistoryLimit=100;let focusStart=fsState.focusStartedAt?new Date(fsState.focusStartedAt).getTime():null;let focusPausedAt=fsState.focusPausedAt?new Date(fsState.focusPausedAt).getTime():null;let focusTopicId=fsState.focusTopicId||'';let focusSubjectId=fsState.focusSubjectId||'';
   const fid=()=>`hub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,9)}`;
   const dateShift=(d,n)=>{const x=new Date((d||today())+'T12:00:00');x.setDate(x.getDate()+n);return `${x.getFullYear()}-${String(x.getMonth()+1).padStart(2,'0')}-${String(x.getDate()).padStart(2,'0')}`;};
   const safeDate=d=>{if(!/^\d{4}-\d{2}-\d{2}$/.test(String(d||'')))return false;const [y,m,day]=String(d).split('-').map(Number);const x=new Date(y,m-1,day);return x.getFullYear()===y&&x.getMonth()===m-1&&x.getDate()===day;};
@@ -30,6 +30,12 @@
     for(const collection of ['journal','papers','goals','studyLogs'])delete value[collection];
     return value;
   }
+  function featureEntityRootFor(source){
+    const value={...(source||fsState)};
+    for(const collection of ['journal','papers','goals','studyLogs'])delete value[collection];
+    return value;
+  }
+  window.NexusGetFeatureEntityRootForCommit=source=>featureEntityRootFor(source||fsState);
   function saveFs(entityChanges=[]){
     focusGoalCacheKey='';
     // Do not evict the large topic/history aggregate for journal, paper, goal or other
@@ -43,6 +49,10 @@
       const featureRoot=JSON.parse(JSON.stringify(featureEntityRoot()));
       const owner=localStorage.getItem('nexus.cloud.last-user-id')||'';
       const workspaceEntries=[{key:FEATURE_KEY,value:featureSnapshot}];
+      const fsrsSettings=window.NexusFSRS?.settings?.();
+      if(fsrsSettings&&typeof fsrsSettings==='object'){
+        workspaceEntries.push({key:'nexus.fsrs.settings.v1',value:JSON.stringify(fsrsSettings)});
+      }
       if(owner&&(frozenEntityChanges===null||frozenEntityChanges.length)){
         const entityRevisionKey=window.NexusStorage?.getWorkspaceEntityRevisionKey?.(owner);
         if(entityRevisionKey)workspaceEntries.push({
@@ -50,12 +60,32 @@
         });
       }
       window.NexusDeleteDiagnosticPhase?.('hub:save:offline-queue-commit');
-      window.NexusOfflineSyncQueue.commitWorkspace(localStorage,workspaceEntries,{state,featureState:fsState},{returnOperationPayload:false});
+      const queueCommit=window.NexusOfflineSyncQueue.commitWorkspace(localStorage,workspaceEntries,{state,featureState:fsState},{
+        returnOperationPayload:false,entityChanges:frozenEntityChanges,
+        trackerRoot:window.NexusGetTrackerEntityRootForCommit?.(state)||null,
+        featureRoot,replaceEntities:frozenEntityChanges===null
+      });
+      if(owner&&(!queueCommit||queueCommit.queued!==true))throw new Error('Owner-scoped Study Hub operation was not queued; the save was not accepted.');
       const storage=window.NexusStorage;
-      if(owner&&storage&&typeof storage.isEnabled==='function'&&storage.isEnabled()&&
-         typeof storage.flush==='function'&&typeof storage.syncWorkspaceEntities==='function'){
-        const durableFlush=storage.flush();
+      let durableFlush=null;
+      if(storage&&typeof storage.isEnabled==='function'&&storage.isEnabled()&&typeof storage.flush==='function'){
+        durableFlush=window.NexusTrackDurableSave
+          ?window.NexusTrackDurableSave(storage.flush()):storage.flush();
+        durableFlush.catch(error=>{
+          if(!window.NexusTrackDurableSave){
+            const status=$('saveStatus');
+            if(status){status.textContent='Save failed — export backup';status.style.color='var(--red)';}
+          }
+          notify('Study Hub data could not be saved to durable device storage. Keep Nexus open and export a backup.');
+          console.error('Nexus Study Hub durable save failed',error);
+        });
+      }else{
+        const status=window.document?.getElementById?.('saveStatus')||null;
+        if(status){status.textContent='Saved on this device';status.style.color='';}
+      }
+      if(owner&&durableFlush&&typeof storage.syncWorkspaceEntities==='function'){
         storage.syncWorkspaceEntities(owner,frozenEntityChanges,{
+          trackerRoot:window.NexusGetTrackerEntityRootForCommit?.(state)||null,
           featureRoot,featureSnapshotJson:featureSnapshot,replace:frozenEntityChanges===null,
           durablePromise:durableFlush
         }).catch(error=>{
@@ -78,7 +108,7 @@
   // Used only by the synchronous offline-queue commit, which serializes the payload
   // before returning. Other consumers should continue using the defensive clone above.
   window.NexusGetFeatureStateForCommit=()=>fsState;
-  window.NexusSetFeatureState=(value,options={})=>{focusGoalCacheKey='';fsState=window.NexusNormalizeFeatureState(value);if(options.applyFsrs!==false&&window.NexusFSRS&&typeof window.NexusFSRS.setSettings==='function')window.NexusFSRS.setSettings(fsState.fsrsSettings,{syncFeature:false,persist:options.persist!==false});focusStart=fsState.focusStartedAt?new Date(fsState.focusStartedAt).getTime():null;focusPausedAt=fsState.focusPausedAt?new Date(fsState.focusPausedAt).getTime():null;focusTopicId=fsState.focusTopicId||'';focusSubjectId=fsState.focusSubjectId||'';if(focusTimer){clearInterval(focusTimer);focusTimer=null;}if(focusStart)focusTimer=setInterval(refreshLiveFocusUi,1000);if(options.persist!==false)saveFs(null);if(options.render!==false)renderHub();if(focusStart&&options.render!==false)refreshLiveFocusUi();return true;};
+  window.NexusSetFeatureState=(value,options={})=>{focusGoalCacheKey='';fsState=window.NexusNormalizeFeatureState(value);if(options.applyFsrs!==false&&window.NexusFSRS&&typeof window.NexusFSRS.setSettings==='function')window.NexusFSRS.setSettings(fsState.fsrsSettings,{syncFeature:false,persist:false});focusStart=fsState.focusStartedAt?new Date(fsState.focusStartedAt).getTime():null;focusPausedAt=fsState.focusPausedAt?new Date(fsState.focusPausedAt).getTime():null;focusTopicId=fsState.focusTopicId||'';focusSubjectId=fsState.focusSubjectId||'';if(focusTimer){clearInterval(focusTimer);focusTimer=null;}if(focusStart)focusTimer=setInterval(refreshLiveFocusUi,1000);const saved=options.persist!==false?saveFs(null):true;if(options.render!==false)renderHub();if(focusStart&&options.render!==false)refreshLiveFocusUi();return saved!==false;};
   let cascadeUndoState=null;
   function captureCascadeUndo(){
     // Cascade deletes replace these arrays and mutate only the target map. Keep the
@@ -1878,6 +1908,7 @@
     const iStream=idx('stream','stream name','course'),iSub=idx('subject','subject name'),iName=idx('topic','lesson','topic name','lesson name');
     if(iName<0)throw new Error('CSV requires a Topic or Lesson column.');
     if(!window.NexusBackupRestoreUtils||typeof window.NexusBackupRestoreUtils.commitLocalStorageAtomically!=='function'||!window.NexusStorageKey)throw new Error('Safe local storage support is unavailable. No data was changed.');
+    const owner=localStorage.getItem('nexus.cloud.last-user-id')||'';
     const nextState=clone(state);
     let added=0,dupes=0,invalid=0;
     const streamMap=new Map(nextState.streams.map(x=>[x.name.toLocaleLowerCase(),x]));
@@ -1919,13 +1950,23 @@
     const entries=[{key:window.NexusStorageKey,value:JSON.stringify(nextState)}];
     const revisionEntry=window.NexusWorkspaceEntityRevisionEntry?.();
     if(revisionEntry)entries.push(revisionEntry);
-    window.NexusOfflineSyncQueue.commitWorkspace(localStorage,entries,
-      {state:nextState,featureState:window.NexusGetFeatureState?window.NexusGetFeatureState():{}},
-      {returnOperationPayload:false});
+    const nextFeatures=window.NexusGetFeatureState?window.NexusGetFeatureState():{};
+    const queueCommit=window.NexusOfflineSyncQueue.commitWorkspace(localStorage,entries,
+      {state:nextState,featureState:nextFeatures},
+      {returnOperationPayload:false,entityChanges:null,
+        trackerRoot:window.NexusGetTrackerEntityRootForCommit?.(nextState)||null,
+        featureRoot:window.NexusGetFeatureEntityRootForCommit?.(nextFeatures)||null,replaceEntities:true});
+    if(owner&&(!queueCommit||queueCommit.queued!==true))throw new Error('Owner-scoped CSV import operation was not queued; the import was not accepted.');
+    const storage=window.NexusStorage;
+    if(storage&&typeof storage.isEnabled==='function'&&storage.isEnabled()&&typeof storage.flush==='function'){
+      await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());
+    }
+    if(!window.NexusTrackDurableSave||!storage||!storage.isEnabled?.()){
+      const saveStatus=$('saveStatus');
+      if(saveStatus){saveStatus.textContent='Saved on this device';saveStatus.style.color='';}
+    }
     state=nextState;
     await window.NexusRebuildEntityProjection?.();
-    const saveStatus=$('saveStatus');
-    if(saveStatus){saveStatus.textContent='Saved on this device';saveStatus.style.color='';}
     if(window.NexusCloudSync)window.NexusCloudSync.schedule();
     try{
       renderAll();
@@ -1941,6 +1982,7 @@
   window.NexusExportFullBackup=fullBackup;
   async function restoreOrMerge(file){
     if(!file)return;
+    const owner=localStorage.getItem('nexus.cloud.last-user-id')||'';
     let committed=false;
     try{
       if(String(file.name||'').toLowerCase().endsWith('.csv')){await importTopicCsv(file);return;}
@@ -1990,9 +2032,19 @@
       ];
       const revisionEntry=window.NexusWorkspaceEntityRevisionEntry?.();
       if(revisionEntry)entries.push(revisionEntry);
-      window.NexusOfflineSyncQueue.commitWorkspace(localStorage,entries,
+      const queueCommit=window.NexusOfflineSyncQueue.commitWorkspace(localStorage,entries,
         {state:nextState,featureState:nextFeatures},
-        {archivePending:mode==='REPLACE',reason:'manual-restore-replace',returnOperationPayload:false});
+        {archivePending:mode==='REPLACE',reason:'manual-restore-replace',returnOperationPayload:false,
+          entityChanges:null,trackerRoot:window.NexusGetTrackerEntityRootForCommit?.(nextState)||null,
+          featureRoot:window.NexusGetFeatureEntityRootForCommit?.(nextFeatures)||null,replaceEntities:true});
+      if(owner&&(!queueCommit||queueCommit.queued!==true))throw new Error('Owner-scoped backup restore operation was not queued; the restore was not accepted.');
+      const storage=window.NexusStorage;
+      if(storage&&typeof storage.isEnabled==='function'&&storage.isEnabled()&&typeof storage.flush==='function'){
+        await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());
+      }else{
+        const saveStatus=$('saveStatus');
+        if(saveStatus){saveStatus.textContent='Saved on this device';saveStatus.style.color='';}
+      }
       committed=true;
       if(mode==='REPLACE')window.NexusStartUndoWorkspaceReplace?.('Backup replaced.');
       state=nextState;
@@ -2007,8 +2059,10 @@
       if(focusTimer){clearInterval(focusTimer);focusTimer=null;}
       if(focusStart){focusTimer=setInterval(refreshLiveFocusUi,1000);}
       if(window.NexusCloudSync)window.NexusCloudSync.schedule();
-      $('saveStatus').textContent='Saved on this device';
-      $('saveStatus').style.color='';
+      if(!window.NexusTrackDurableSave||!storage||!storage.isEnabled?.()){
+        $('saveStatus').textContent='Saved on this device';
+        $('saveStatus').style.color='';
+      }
       renderAll();
       renderHub();
       if(focusStart)refreshLiveFocusUi();
@@ -2264,14 +2318,26 @@ Reconstructed: ${recalled||'Not recorded.'}`,fix:gaps||'No specific gap recorded
       ];
       const revisionEntry=window.NexusWorkspaceEntityRevisionEntry?.(owner);
       if(revisionEntry)entries.push(revisionEntry);
-      queue.commitWorkspace(localStorage,entries,{state:resetState,featureState:resetFeatures},{archivePending:true,reason:'manual-reset',returnOperationPayload:false});
+      const resetCommit=queue.commitWorkspace(localStorage,entries,{state:resetState,featureState:resetFeatures},{
+        archivePending:true,reason:'manual-reset',returnOperationPayload:false,entityChanges:null,
+        trackerRoot:window.NexusGetTrackerEntityRootForCommit?.(resetState)||null,
+        featureRoot:window.NexusGetFeatureEntityRootForCommit?.(resetFeatures)||null,replaceEntities:true
+      });
+      if(owner&&(!resetCommit||resetCommit.queued!==true))throw new Error('Owner-scoped workspace reset operation was not queued; the reset was not accepted.');
+      const storage=window.NexusStorage;
+      if(storage&&typeof storage.isEnabled==='function'&&storage.isEnabled()&&typeof storage.flush==='function'){
+        await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());
+      }
+      if(!window.NexusTrackDurableSave||!storage||!storage.isEnabled?.()){
+        const status=$('saveStatus');
+        if(status){status.textContent='Saved on this device';status.style.color='';}
+      }
       window.NexusStartUndoWorkspaceReplace?.('Workspace reset.');
       state=resetState;fsState=resetFeatures;
       if(window.NexusFSRS&&typeof window.NexusFSRS.setSettings==='function')window.NexusFSRS.setSettings(resetFeatures.fsrsSettings,{syncFeature:false,persist:false});
       focusGoalCacheKey='';focusStart=null;focusPausedAt=null;focusTopicId='';focusSubjectId='';
       if(focusTimer){clearInterval(focusTimer);focusTimer=null;}
       if(window.NexusClearCascadeUndo)window.NexusClearCascadeUndo();
-      const storage=window.NexusStorage;
       if(storage&&typeof storage.isEnabled==='function'&&storage.isEnabled()&&typeof storage.flush==='function')await storage.flush();
       OLD_KEYS.forEach(k=>localStorage.removeItem(k));
       if(storage&&typeof storage.isEnabled==='function'&&storage.isEnabled()&&typeof storage.flush==='function')await storage.flush();

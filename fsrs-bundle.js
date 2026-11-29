@@ -273,8 +273,12 @@
     settings: () => Object.assign({}, settings),
     setSettings(patch, options = {}) {
       settings = normalizeSettings({ ...settings, ...(patch && typeof patch === "object" ? patch : {}) });
-      if (options.persist !== false) {
-        try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) {}
+      let saved = true;
+      const syncFeature = options.syncFeature !== false &&
+        typeof root.NexusGetFeatureState === "function" &&
+        typeof root.NexusSetFeatureState === "function";
+      if (options.persist !== false && !syncFeature) {
+        try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) { saved = false; }
       }
       sched = build();
       // Backup/cloud restores can change scheduler settings after the controls
@@ -288,16 +292,17 @@
       // FSRS configuration belongs to the workspace, not only this browser.
       // A caller applying a remote/backup snapshot can suppress this reverse-sync
       // to avoid a second feature-state save while the atomic workspace is committing.
-      if (options.syncFeature !== false && typeof root.NexusGetFeatureState === "function" &&
-          typeof root.NexusSetFeatureState === "function") {
+      if (syncFeature) {
         try {
           const featureState = root.NexusGetFeatureState();
           featureState.fsrsSettings = Object.assign({}, settings);
-          root.NexusSetFeatureState(featureState, { persist: true, render: false, applyFsrs: false });
+          saved = root.NexusSetFeatureState(featureState, { persist: true, render: false, applyFsrs: false }) !== false;
         } catch (error) {
+          saved = false;
           try { console.warn("FSRS settings are active locally but could not be added to the saved workspace.", error); } catch (_) {}
         }
       }
+      return saved;
     },
 
     /** Validate/clean a stored card (used when loading data). Returns undefined if unusable. */
@@ -376,17 +381,22 @@
   // 0) Card storage, separate from the app's own data so nothing else has to change.
   const CARDS_KEY = "nexus.fsrs.cards.v1";
   const readCards = () => { try { return JSON.parse(localStorage.getItem(CARDS_KEY) || "{}") || {}; } catch (_) { return {}; } };
-  function persistCards() {
-    const stored = readCards(), out = {}, ids = new Set(state.topics.map((t) => t.id));
+  function cardsSnapshot() {
+    const storedValue = readCards();
+    const stored = storedValue && typeof storedValue === "object" && !Array.isArray(storedValue)
+      ? storedValue : {};
+    const topics = Array.isArray(state.topics) ? state.topics : [];
+    const out = {}, ids = new Set(topics.map((t) => t.id));
     for (const id of ids) if (stored[id]) out[id] = stored[id];
-    for (const t of state.topics) {
+    for (const t of topics) {
       if (t.fsrs) out[t.id] = t.fsrs;
       else if (!(t.reviewCount > 0)) delete out[t.id];
     }
-    try { localStorage.setItem(CARDS_KEY, JSON.stringify(out)); } catch (_) {}
+    return out;
   }
-  const baseSave = save;
-  save = function () { persistCards(); return baseSave.apply(this, arguments); };
+  // The card cache is derived from the tracker snapshot. Stage it as an entry in
+  // app-core's workspace transaction instead of writing it ahead of that commit.
+  window.NexusGetFSRSCardsSnapshot = () => JSON.stringify(cardsSnapshot());
 
   // 1) Interval used by the preview buttons, the review preview and saveReview().
   interval = function (rating) {
@@ -396,23 +406,8 @@
     return Number.isFinite(days) && days > 0 ? days : 1;
   };
 
-  // 2) Store FSRS memory state when a review is saved.
-  const origSave = saveReview;
-  saveReview = function (rating) {
-    const t = getTopic(reviewTopicId);
-    const r = Number(rating === undefined ? selectedReviewRating : rating);
-    const pending = t && r >= 1 && r <= 5 ? N.review(t, r, new Date()) : null;
-    const before = t ? t.reviewCount : 0;
-    if (rating === undefined) origSave(); else origSave(rating);
-    if (pending && t.reviewCount > before) {
-      // A user-selected date overrides the scheduled due date, but not the FSRS memory update.
-      // Keep the stored card's due date aligned with the date shown in Nexus.
-      const customDue = document.getElementById("reviewCustomDue")?.value || "";
-      if (/^\d{4}-\d{2}-\d{2}$/.test(customDue)) pending.fsrs.due = customDue;
-      t.fsrs = pending.fsrs;
-      save();
-    } // origSave returns early on invalid input
-  };
+  // 2) app-core prepares FSRS memory before its single topic/history commit.
+  // Keeping the hook here would create a second save after the success notification.
 
   // 3) One-time/ongoing migration: build FSRS state for reviewed topics that lack it.
   function ensureMigrated() {
@@ -463,11 +458,11 @@
     out.textContent = Math.round(s.request_retention * 100) + "%";
     ret.addEventListener("input", () => { out.textContent = Math.round(ret.value * 100) + "%"; });
     const apply = () => {
-      N.setSettings({
+      const saved=N.setSettings({
         request_retention: Number(ret.value),
         maximum_interval: Math.min(120, Math.max(30, Number(max.value) || 120)),
       });
-      notify("FSRS-6 settings saved. They apply to future reviews.");
+      if(saved!==false)notify("FSRS-6 settings saved. They apply to future reviews.");
     };
     [ret, max].forEach((el) => el.addEventListener("change", apply));
   }

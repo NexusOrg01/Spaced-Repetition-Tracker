@@ -49,6 +49,16 @@
   };
   function shown(value){return value===ABSENT?null:copy(value);}
   function putOwn(target,key,value){Object.defineProperty(target,key,{value,enumerable:true,configurable:true,writable:true});}
+
+  // Shared with recovery verification so legacy-baseline defaults are not
+  // mistaken for deliberate local edits when the cloud already has a real value.
+  function missingBaselineDefaultResolution(path,basePresent,localPresent,localValue,remotePresent,remoteValue){
+    if(basePresent||!Object.prototype.hasOwnProperty.call(MISSING_BASELINE_DEFAULTS,path))return null;
+    const fallback=MISSING_BASELINE_DEFAULTS[path];
+    if(localPresent&&same(localValue,fallback)&&!(remotePresent&&same(remoteValue,fallback)))return 'remote';
+    if(remotePresent&&same(remoteValue,fallback)&&!(localPresent&&same(localValue,fallback)))return 'local';
+    return null;
+  }
   function recordConflict(conflicts,path,base,local,remote,resolution){
     conflicts.push({path,base:shown(base),local:shown(local),remote:shown(remote),basePresent:base!==ABSENT,localPresent:local!==ABSENT,remotePresent:remote!==ABSENT,resolution:resolution||'local'});
   }
@@ -62,11 +72,9 @@
     // If an older saved baseline predates a preference field, a client-added
     // application default is not evidence of a deliberate edit. Prefer the
     // non-default side; two distinct non-default edits still use conflict handling.
-    if(base===ABSENT&&Object.prototype.hasOwnProperty.call(MISSING_BASELINE_DEFAULTS,path)){
-      const fallback=MISSING_BASELINE_DEFAULTS[path];
-      if(same(local,fallback)&&!same(remote,fallback))return remote;
-      if(same(remote,fallback)&&!same(local,fallback))return local;
-    }
+    const defaultResolution=missingBaselineDefaultResolution(path,base!==ABSENT,local!==ABSENT,local,remote!==ABSENT,remote);
+    if(defaultResolution==='remote')return remote;
+    if(defaultResolution==='local')return local;
     if(same(local,base))return remote;
     if(same(remote,base))return local;
     // A concurrent delete versus edit is a genuine conflict. Keep the edited
@@ -178,12 +186,23 @@
   const MERGE_YIELD_BATCH=400;
   const SAME_YIELD_BATCH=2048;
   function yieldToBrowser(){return new Promise(resolve=>setTimeout(resolve,0));}
-  async function sameAsync(a,b){
+  function throwIfComparisonAborted(signal){
+    if(!signal||!signal.aborted)return;
+    const reason=signal.reason;
+    const error=new Error(reason&&typeof reason.message==='string'
+      ?reason.message:'Workspace comparison was cancelled.');
+    error.name='AbortError';error.code='NEXUS_SYNC_CANCELLED';
+    if(reason)error.cause=reason;
+    throw error;
+  }
+  async function sameAsync(a,b,signal){
+    throwIfComparisonAborted(signal);
     // Iterative structural comparison avoids giant stable-JSON strings and recursive
     // call-stack growth. A frame is retained per nesting level, not per record.
     const stack=[{a,b,entered:false}],hasOwn=Object.prototype.hasOwnProperty;
     let inspected=0;
     while(stack.length){
+      throwIfComparisonAborted(signal);
       const frame=stack[stack.length-1];
       if(!frame.entered){
         frame.entered=true;
@@ -213,7 +232,7 @@
       const key=frame.isArray?frame.index++:frame.keys[frame.index++];
       stack.push({a:frame.a[key],b:frame.b[key],entered:false});
       inspected++;
-      if(inspected%SAME_YIELD_BATCH===0)await yieldToBrowser();
+      if(inspected%SAME_YIELD_BATCH===0){await yieldToBrowser();throwIfComparisonAborted(signal);}
     }
     return true;
   }
@@ -330,5 +349,5 @@
     const featureState=await mergeSectionAsync(base.featureState,localPayload.featureState||{},remotePayload.featureState||{},'featureState',['journal','papers','goals','studyLogs'],conflicts);
     return finishMerge(base,localPayload,remotePayload,state,featureState,conflicts);
   }
-  return {merge,mergeAsync,stable,sameAsync};
+  return {merge,mergeAsync,stable,sameAsync,missingBaselineDefaultResolution};
 });
