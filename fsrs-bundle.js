@@ -291,15 +291,18 @@
       // FSRS configuration belongs to the workspace, not only this browser.
       // A caller applying a remote/backup snapshot can suppress this reverse-sync
       // to avoid a second feature-state save while the atomic workspace is committing.
+      let saved = true;
       if (syncFeature) {
         try {
           const featureState = root.NexusGetFeatureState();
           featureState.fsrsSettings = Object.assign({}, settings);
-          root.NexusSetFeatureState(featureState, { persist: true, render: false, applyFsrs: false });
+          saved = root.NexusSetFeatureState(featureState, { persist: true, render: false, applyFsrs: false }) !== false;
         } catch (error) {
+          saved = false;
           try { console.warn("FSRS settings are active locally but could not be added to the saved workspace.", error); } catch (_) {}
         }
       }
+      return saved;
     },
 
     /** Validate/clean a stored card (used when loading data). Returns undefined if unusable. */
@@ -455,11 +458,11 @@
     out.textContent = Math.round(s.request_retention * 100) + "%";
     ret.addEventListener("input", () => { out.textContent = Math.round(ret.value * 100) + "%"; });
     const apply = () => {
-      N.setSettings({
+      const saved=N.setSettings({
         request_retention: Number(ret.value),
         maximum_interval: Math.min(120, Math.max(30, Number(max.value) || 120)),
       });
-      notify("FSRS-6 settings saved. They apply to future reviews.");
+      if(saved!==false)notify("FSRS-6 settings saved. They apply to future reviews.");
     };
     [ret, max].forEach((el) => el.addEventListener("change", apply));
   }
