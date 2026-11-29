@@ -3241,10 +3241,11 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     topics:[{id:topicId,subjectId:'subject-'+topicId,name,notes:'',reviewCount:0,streak:0,lapses:0}],
     history:[],exams:[],settings:{theme:'dark'}
   });
-  const makeFeatures=()=>({version:1,journal:[],papers:[],goals:[],studyLogs:[]});
+  const makeFeatures=()=>({version:1,journal:[],papers:[],goals:[],studyLogs:[],
+    fsrsSettings:{request_retention:0.9,maximum_interval:120,enable_fuzz:false,w:null}});
   const rootsFor=(state,features)=>({
     trackerRoot:{schema:state.schema,settings:state.settings||{}},
-    featureRoot:{version:features.version||1}
+    featureRoot:{version:features.version||1,fsrsSettings:features.fsrsSettings||{}}
   });
   const native=new MemoryStorage([
     ['recall.study.tracker.v1',JSON.stringify(makeState('topic-A','Initial A'))],
@@ -3261,9 +3262,12 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.ok(initialProjection&&initialProjection.generation,'the initial owner projection must have a verified generation');
   let saveSequence=0;
   const stageWorkspaceCommit=(api,queueApi,storage,owner,state,features,changes,replace=false)=>{
-    const roots=rootsFor(state,features),entries=[
+    const roots=rootsFor(state,features),cards=Object.fromEntries((state.topics||[])
+      .filter(topic=>topic&&topic.fsrs).map(topic=>[String(topic.id),topic.fsrs])),entries=[
       {key:'recall.study.tracker.v1',value:JSON.stringify(state)},
-      {key:'recall.study.features.v1',value:JSON.stringify(features)}
+      {key:'recall.study.features.v1',value:JSON.stringify(features)},
+      {key:'nexus.fsrs.cards.v1',value:JSON.stringify(cards)},
+      {key:'nexus.fsrs.settings.v1',value:JSON.stringify(features.fsrsSettings||{})}
     ];
     const revisionKey=api.getWorkspaceEntityRevisionKey(owner);
     if(revisionKey)entries.push({key:revisionKey,value:'dla10b-'+(++saveSequence)});
@@ -3287,10 +3291,14 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     return {...staged,sync};
   };
   const switchOwner=async(api,storage,owner,state,features)=>{
+    const cards=Object.fromEntries((state.topics||[]).filter(topic=>topic&&topic.fsrs)
+      .map(topic=>[String(topic.id),topic.fsrs]));
     const durable=api.commitLocalStorageEntries([
       {key:'nexus.cloud.last-user-id',value:owner},
       {key:'recall.study.tracker.v1',value:JSON.stringify(state)},
-      {key:'recall.study.features.v1',value:JSON.stringify(features)}
+      {key:'recall.study.features.v1',value:JSON.stringify(features)},
+      {key:'nexus.fsrs.cards.v1',value:JSON.stringify(cards)},
+      {key:'nexus.fsrs.settings.v1',value:JSON.stringify(features.fsrsSettings||{})}
     ],{workspaceOperations:[]});
     await durable;
     let projection=await api.readWorkspaceEntities(owner);
@@ -3323,6 +3331,8 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const reviewedState=clone(replacementState);
   reviewedState.topics[0].name='Reviewed topic A';
   reviewedState.topics[0].reviewCount=1;
+  reviewedState.topics[0].fsrs={stability:12,difficulty:5,reps:1,lapses:0,
+    lastReview:'2026-11-29',due:'2026-12-06',intervalDays:7};
   const reviewEntry={id:'review-A1',topicId:'topic-A',rating:4,reviewedAt:'2026-11-29',
     intervalDays:7,dueDate:'2026-12-06',note:'Integrated durable review'};
   reviewedState.history.unshift(reviewEntry);
@@ -3347,6 +3357,8 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.equal(reviewOutbox.operations[0].generation,replacementOutbox.operations[0].generation);
   assert.equal(reviewOutbox.operations[0].workspaceRevision,reviewSnapshot.workspaceRevision);
   assert.deepEqual(reviewOutbox.operations[0].changes.map(change=>change.collection),['topics','history']);
+  assert.deepEqual(reviewOutbox.operations[0].payload.state.topics[0].fsrs,reviewedState.topics[0].fsrs,
+    'the review operation payload must include its FSRS memory update in the same logical commit');
   assert.match(reviewOutbox.operations[0].requestHash,/^[a-f0-9]{64}$/);
   assert.deepEqual(reviewOutbox.operations[0].supersededOperationIds,[replacementCommit.result.operation.operationId]);
 
@@ -3375,6 +3387,8 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const beforeFailureRevision=loaded.api.getStatus().revision;
   const beforeFailureOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
   const durableLegacyQueueBefore=native.getItem(queue.KEY);
+  const durableCardsBefore=native.getItem('nexus.fsrs.cards.v1');
+  const durableFsrsSettingsBefore=native.getItem('nexus.fsrs.settings.v1');
   const failedState=clone(reviewedState);
   failedState.topics[0].name='This write must roll back';
   const failedChanges=[{collection:'topics',id:'topic-A',operation:'put',position:0,value:failedState.topics[0]}];
@@ -3396,6 +3410,10 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     'a failed integrated transaction must not create an orphan workspace-operation envelope');
   assert.equal(native.getItem(queue.KEY),durableLegacyQueueBefore,
     'a failed integrated transaction must not persist an orphan legacy snapshot queue update');
+  assert.equal(native.getItem('nexus.fsrs.cards.v1'),durableCardsBefore,
+    'a failed integrated transaction must not persist an orphan FSRS card-cache update');
+  assert.equal(native.getItem('nexus.fsrs.settings.v1'),durableFsrsSettingsBefore,
+    'a failed integrated transaction must not persist an orphan FSRS settings-cache update');
   assert.equal(queue.getPending(localStorage,ownerA).payload.state.topics[0].name,'This write must roll back',
     'the in-memory legacy queue may retain the retry candidate without claiming it was durable');
   const retryResult=await loaded.api.flush();
@@ -3411,6 +3429,11 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.equal(retryOutbox.ok,true);
   assert.equal(retryOutbox.operations.length,1);
   assert.equal(retryOutbox.operations[0].payload.state.topics[0].name,'This write must roll back');
+  assert.deepEqual(JSON.parse(native.getItem('nexus.fsrs.cards.v1')),
+    Object.fromEntries(failedState.topics.filter(topic=>topic&&topic.fsrs).map(topic=>[String(topic.id),topic.fsrs])),
+    'the retry must commit the derived FSRS card cache with the tracker snapshot');
+  assert.deepEqual(JSON.parse(native.getItem('nexus.fsrs.settings.v1')),hubFeatures.fsrsSettings,
+    'the retry must commit FSRS settings with the Study Hub snapshot');
   assert.deepEqual(retryOutbox.operations[0].supersededOperationIds.slice().sort(),
     [hubCommit.result.operation.operationId,reviewCommit.result.operation.operationId,
       replacementCommit.result.operation.operationId].sort(),
@@ -3458,7 +3481,9 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   // workspace-operation namespace, while leaving account A's records intact.
   queue.forgetAccount(localStorage,ownerB,[
     {key:'recall.study.tracker.v1',value:null},
-    {key:'recall.study.features.v1',value:null}
+    {key:'recall.study.features.v1',value:null},
+    {key:'nexus.fsrs.cards.v1',value:null},
+    {key:'nexus.fsrs.settings.v1',value:null}
   ]);
   await loaded.api.flush();
   const deletedB=await loaded.api.deleteWorkspaceEntities(ownerB);
@@ -3466,6 +3491,10 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     'account deletion must remove the separate workspace-operation outbox namespace');
   assert.equal(queue.getPending(localStorage,ownerB),null,
     'account deletion must remove the legacy pending snapshot queue for the deleted owner');
+  assert.equal(native.getItem('nexus.fsrs.cards.v1'),null,
+    'account deletion must remove the active account FSRS card cache');
+  assert.equal(native.getItem('nexus.fsrs.settings.v1'),null,
+    'account deletion must remove the active account FSRS settings cache');
   const remainingBEnvelopes=Array.from(idb.databases.get('nexus-workspace-v1').stores.get('outbox').values())
     .filter(item=>item&&item.kind==='workspace-operation'&&item.ownerId===ownerB);
   assert.equal(remainingBEnvelopes.length,0,'deleted-account operation envelopes must be physically removed');
