@@ -430,10 +430,11 @@ assert.ok(offlineRecovery.includes("if(currentOwner===userId){") &&
   offlineRecovery.includes("error.code!=='NEXUS_OFFLINE_QUEUE_TOO_LARGE'") &&
   offlineRecovery.includes("rebuildOversizedOfflineQueue(queue,userId,snapshot()") &&
   offlineRecovery.includes("if(oversizedQueueDetected){") &&
-  offlineRecovery.includes("rebuildOversizedOfflineQueue(queue,userId,snapshot()") &&
-  offlineRecovery.includes("durableReadScope.race(durable.getWorkspace(userId)") &&
-  offlineRecovery.includes("flushDurableLocalWrites(parentSignal)"),
-  'queue recovery must work for both the active account and a different account restored from its own IndexedDB/base workspace');
+  offlineRecovery.includes("durableReadScope.race(accountStorage.getWorkspace(userId)") &&
+  offlineRecovery.includes("const pending=queue&&queue.getPending(localStorage,userId);") &&
+  offlineRecovery.includes("const base=queue&&queue.getBase(localStorage,userId);") &&
+  offlineRecovery.includes("await flushDurableLocalWrites(parentSignal);"),
+  'queue recovery must remain owner-scoped for active, IndexedDB, pending-queue, and verified-base restoration paths and flush the restored workspace durably');
 
 assert.ok(studyHub.includes('function openAnalyticsPdfDialog()') &&
   studyHub.includes('function resolvePdfExportSelection(dialog)') &&
