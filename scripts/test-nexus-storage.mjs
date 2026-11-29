@@ -1606,6 +1606,51 @@ assert.equal((await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,1000
   assert.equal((await first.api.getWorkspaceEntityProjectionReadiness(owner)).ready,true,
     'a cancelled replacement must leave the old current projection reusable');
 
+  // Reproduce the precise race from the cold-restore failure: IndexedDB completes
+  // a row batch, then the session is cancelled before migrateWorkspaceEntities
+  // resumes after await. This must be reported as cancellation, never IDB failure.
+  const postCommitController=new AbortController();
+  let postCommitAbortObserved=false;
+  const previousWriteCommitHook=idb.onWriteTransactionComplete;
+  idb.onWriteTransactionComplete=storeNames=>{
+    if(!postCommitAbortObserved&&Array.isArray(storeNames)&&
+       storeNames.length===1&&storeNames[0]==='workspaces'){
+      postCommitAbortObserved=true;
+      postCommitController.abort(new Error('projection rebuild cancelled after committed batch'));
+    }
+  };
+  try{
+    await assert.rejects(
+      first.api.migrateWorkspaceEntities(owner,replacementState,afterFirst.featureState,{
+        expectedRevision:first.api.getStatus().revision,signal:postCommitController.signal
+      }),
+      error=>{
+        assert.equal(error.code,'NEXUS_SYNC_CANCELLED',
+          'an abort after a committed IndexedDB batch must retain its cancellation code');
+        assert.equal(error.nexusEntityProjectionFailureStage,'generate-rows',
+          'a committed batch followed by cancellation must advance beyond the row-write stage');
+        assert.equal(error.nexusEntityProjectionFailureReason,'cancelled',
+          'post-commit cancellation must not be classified as an IndexedDB write failure');
+        assert.notEqual(error.nexusEntityProjectionFailureReason,'indexeddb-write-failed');
+        assert.equal(error.nexusEntityProjectionFailureStore,undefined,
+          'cancellation must not carry a synthetic failed-transaction store attribution');
+        return true;
+      },
+      'post-commit cancellation must remain distinguishable from a failed IndexedDB transaction'
+    );
+  }finally{
+    idb.onWriteTransactionComplete=previousWriteCommitHook;
+  }
+  assert.equal(postCommitAbortObserved,true,
+    'the regression must cancel from the successful IndexedDB transaction-complete callback');
+  const afterPostCommitAbort=await first.api.readWorkspaceEntities(owner);
+  assert.equal(afterPostCommitAbort.generation,generationBeforeAbort,
+    'post-commit cancellation must retain the previously active complete generation');
+  assert.equal(afterPostCommitAbort.state.topics[0].name,'Entity-authoritative title',
+    'the previous generation must remain readable after post-commit cancellation');
+  assert.equal((await first.api.getWorkspaceEntityProjectionReadiness(owner)).ready,true,
+    'post-commit cancellation must leave the previous projection ready');
+
   // Simulate a fresh page context. Its first IndexedDB snapshot is older than the
   // entity projection; startup must hydrate the newer entity state before modules read it.
   const second=loadApi(makeWindow(native,idb));
