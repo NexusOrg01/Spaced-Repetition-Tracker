@@ -166,8 +166,10 @@ assert.ok(!html.includes('<script defer src="./fsrs-bundle.js"></script>') &&
   fsrsRuntimeAssets.indexOf('fsrs-bundle.js') > fsrsRuntimeAssets.indexOf('app-core.js') &&
   fsrsRuntimeAssets.indexOf('fsrs-bundle.js') < fsrsRuntimeAssets.indexOf('study-hub.js'),
   'the FSRS integration must load after tracker core initialization and before Study Hub');
-assert.ok(bundle.includes('save = function () { persistCards(); return baseSave.apply(this, arguments); }'),
-  'FSRS memory state must be persisted whenever Nexus saves tracker data');
+assert.ok(bundle.includes('window.NexusGetFSRSCardsSnapshot = () => JSON.stringify(cardsSnapshot());') &&
+  appSource.includes('const fsrsCardsSnapshot=window.NexusGetFSRSCardsSnapshot?.();') &&
+  appSource.includes("workspaceEntries.push({key:'nexus.fsrs.cards.v1',value:fsrsCardsSnapshot});"),
+  'FSRS memory cache must be staged inside the same durable tracker workspace transaction, not written by a second save hook');
 assert.ok(bundle.includes('saveReview = function (rating)') && bundle.includes('t.fsrs = pending.fsrs;'),
   'a successful review must persist the computed FSRS memory state on its topic');
 assert.ok(bundle.includes('if (/^\\d{4}-\\d{2}-\\d{2}$/.test(customDue)) pending.fsrs.due = customDue;'),
