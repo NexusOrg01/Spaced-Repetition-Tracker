@@ -3537,7 +3537,7 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const reloaded=loadApi(makeWindow(native,idb));
   assert.equal(await reloaded.api.bootstrap(),true,'the integrated workspace and outbox must survive browser reload');
   const reloadedQueue=loadQueueStack(reloaded.context);
-  const reloadedOutboxRows=idb.databases.get('nexus-workspace-v1').stores.get('outbox');
+  const getReloadedOutboxRows=()=>idb.databases.get('nexus-workspace-v1').stores.get('outbox');
   const afterReload=await reloaded.api.readWorkspacePendingOperations(ownerA);
   assert.equal(afterReload.ok,true);
   assert.deepEqual(afterReload.operations.map(item=>item.operationId),[retryOutbox.operations[0].operationId]);
@@ -3555,19 +3555,19 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     {collection:'topics',id:'topic-C',operation:'put',position:0,value:c1State.topics[0]}
   ],false);
   const c1Key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c1.result.operation.operationId;
-  const c1Envelope=clone(reloadedOutboxRows.get(c1Key));
+  const c1Envelope=clone(getReloadedOutboxRows().get(c1Key));
   assert.ok(c1Envelope,'the first bounded-queue operation must be durable');
   const c2State=clone(c1State);c2State.topics[0].name='C2';
   const c2=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerC,c2State,featuresC,[
     {collection:'topics',id:'topic-C',operation:'put',position:0,value:c2State.topics[0]}
   ],false);
   const c2Key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c2.result.operation.operationId;
-  const c2Envelope=clone(reloadedOutboxRows.get(c2Key));
+  const c2Envelope=clone(getReloadedOutboxRows().get(c2Key));
   assert.ok(c2Envelope,'the second bounded-queue operation must be durable');
-  reloadedOutboxRows.set(c1Envelope.key,{...c1Envelope,deliveryState:'pending',attemptCount:0});
-  reloadedOutboxRows.set(c2Envelope.key,{...c2Envelope,deliveryState:'in_flight',attemptCount:1,
+  getReloadedOutboxRows().set(c1Envelope.key,{...c1Envelope,deliveryState:'pending',attemptCount:0});
+  getReloadedOutboxRows().set(c2Envelope.key,{...c2Envelope,deliveryState:'in_flight',attemptCount:1,
     dependsOn:[c1.result.operation.operationId]});
-  idb.sortedKeys.delete(reloadedOutboxRows);
+  idb.sortedKeys.delete(getReloadedOutboxRows());
   let previousState=c2State;
   const commitCWithoutProjectionSync=async state=>{
     const staged=stageWorkspaceCommit(reloaded.api,reloadedQueue,reloadedStorage,ownerC,state,featuresC,[
@@ -3578,25 +3578,25 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   };
   const c3State=clone(previousState);c3State.topics[0].name='C3';
   const c3=await commitCWithoutProjectionSync(c3State);
-  const c3Envelope=reloadedOutboxRows.get('workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c3.operation.operationId);
+  const c3Envelope=getReloadedOutboxRows().get('workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c3.operation.operationId);
   assert.ok(c3Envelope);
   assert.deepEqual(c3Envelope.dependsOn.slice().sort(),
     [c1.result.operation.operationId,c2.result.operation.operationId].sort(),
     'the full dependency closure, including a pending predecessor of an attempted operation, must be retained');
-  reloadedOutboxRows.set(c3Envelope.key,{...c3Envelope,deliveryState:'in_flight',attemptCount:1});
-  idb.sortedKeys.delete(reloadedOutboxRows);
+  getReloadedOutboxRows().set(c3Envelope.key,{...c3Envelope,deliveryState:'in_flight',attemptCount:1});
+  idb.sortedKeys.delete(getReloadedOutboxRows());
   previousState=c3State;
   for(let sequence=4;sequence<=100;sequence++){
     const next=clone(previousState);next.topics[0].name='C'+sequence;
     const result=await commitCWithoutProjectionSync(next);
     const key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+result.operationId;
-    const row=reloadedOutboxRows.get(key);
+    const row=getReloadedOutboxRows().get(key);
     assert.ok(row,'every operation up to the hard queue bound must be persisted');
-    reloadedOutboxRows.set(key,{...row,deliveryState:'in_flight',attemptCount:1});
-    idb.sortedKeys.delete(reloadedOutboxRows);
+    getReloadedOutboxRows().set(key,{...row,deliveryState:'in_flight',attemptCount:1});
+    idb.sortedKeys.delete(getReloadedOutboxRows());
     previousState=next;
   }
-  const capRows=Array.from(reloadedOutboxRows.values()).filter(item=>item&&item.kind==='workspace-operation'&&item.ownerId===ownerC);
+  const capRows=Array.from(getReloadedOutboxRows().values()).filter(item=>item&&item.kind==='workspace-operation'&&item.ownerId===ownerC);
   assert.equal(capRows.length,100,'the workspace operation queue must never exceed 100 unresolved operations');
   const overflowState=clone(previousState);overflowState.topics[0].name='C101 must not commit';
   const overflow=stageWorkspaceCommit(reloaded.api,reloadedQueue,reloadedStorage,ownerC,overflowState,featuresC,[
@@ -3607,7 +3607,7 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const afterOverflow=await reloaded.api.getWorkspace(ownerC);
   assert.equal(afterOverflow.state.topics[0].name,previousState.topics[0].name,
     'queue-bound failure must roll back the new workspace snapshot');
-  const afterOverflowRows=Array.from(reloadedOutboxRows.values()).filter(item=>item&&item.kind==='workspace-operation'&&item.ownerId===ownerC);
+  const afterOverflowRows=Array.from(getReloadedOutboxRows().values()).filter(item=>item&&item.kind==='workspace-operation'&&item.ownerId===ownerC);
   assert.equal(afterOverflowRows.length,100,'queue-bound failure must preserve every existing operation');
   assert.ok(afterOverflowRows.some(item=>item.operationId===c1.result.operation.operationId),
     'an unattempted dependency must not be discarded');
