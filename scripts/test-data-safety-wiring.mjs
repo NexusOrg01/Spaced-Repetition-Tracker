@@ -396,7 +396,7 @@ assert.ok(dangerScreen.includes('Neither option can remotely erase offline copie
 assert.ok(restore.includes("archivePending:mode==='REPLACE'"), 'replace restore must archive the prior pending snapshot after explicit confirmation');
 
 const cloud = section(cloudSync, 'async function applyWorkspaceSnapshot(nextState,rawFeatures,ownerId,parentSignal,options={}){', 'async function initializeSession(s)', 'cloud workspace hydration');
-const cloudCommit = cloud.indexOf('commitLocalStorageAtomically(localStorage,entries)');
+const cloudCommit = cloud.indexOf('await applyScope.race(window.NexusBackupRestoreUtils.commitLocalStorageAtomically(');
 const cloudCompact = cloud.indexOf('window.NexusOfflineSyncQueue.compactMetadata(localStorage)');
 assert.ok(cloudCompact >= 0 && cloudCommit > cloudCompact, 'compact legacy sync snapshots before cloud hydration writes the restored workspace');
 
