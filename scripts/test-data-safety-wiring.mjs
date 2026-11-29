@@ -198,7 +198,7 @@ assert.ok(backupUtils.includes('function normalizeFsrsSettings') && backupUtils.
 assert.ok(cloudSync.includes('async function flushDurableLocalWrites(parentSignal)') && cloudSync.includes("await uploadScope.race(flushDurableLocalWrites(uploadScope.signal),'local sync persistence');status('Synced');"), 'sync queue acknowledgements, bases, and cloud write verification metadata must be durable before a synced status is shown');
 assert.ok(cloudSync.includes("await flushDurableLocalWrites();\n  ready=true;"), 'restoring a remote workspace must durably commit the associated merge base before marking the account ready');
 const hydratedWorkspace = section(cloudSync, 'async function applyWorkspaceSnapshot(', 'async function applyRemote(', 'cloud workspace persistence');
-const workspaceCommit = hydratedWorkspace.indexOf("await applyScope.race(window.NexusBackupRestoreUtils.commitLocalStorageAtomically(localStorage,entries),'atomic workspace replacement');");
+const workspaceCommit = hydratedWorkspace.indexOf('await applyScope.race(window.NexusBackupRestoreUtils.commitLocalStorageAtomically(');
 const workspacePublish = hydratedWorkspace.indexOf('state=safeState;');
 assert.ok(workspaceCommit >= 0 && workspacePublish > workspaceCommit, 'cloud/local workspace hydration must wait for the atomic durable commit before publishing the new in-memory state');
 const localRender = hydratedWorkspace.indexOf('renderAll();');
@@ -209,7 +209,7 @@ assert.ok(cloudSync.includes('await storage.waitForWorkspaceEntitySync(ownerId)'
   'Delta publication and pull must wait for the owner-bound projection to become current after local-first rendering');
 assert.ok(cloudSync.includes('async function applyRemote(payload,ownerId,serverVersion)') && cloudSync.includes('await applyWorkspaceSnapshot('), 'remote restore and account switching must await durable workspace hydration before reporting the account ready');
 assert.ok(cloudSync.includes('async function applyLocalMerged(localPayload,remotePayload)') && cloudSync.includes('await initScope.race(applyLocalMerged('), 'manual merge must wait for its local durable commit before proceeding to upload or claiming success');
-assert.ok(bootstrap.includes('await window.NexusStorage.bootstrap({ hydrateEntities: true })') && bootstrap.includes('for (const asset of RUNTIME_ASSETS) await loadScript(asset)'), 'app modules must wait for entity-first storage initialization and load sequentially');
+assert.ok(bootstrap.includes('await window.NexusStorage.bootstrap()') && !bootstrap.includes('hydrateEntities: true') && bootstrap.includes('for (const asset of RUNTIME_ASSETS) await loadScript(asset)'), 'app modules must wait for bounded local storage initialization, defer full entity hydration until owner resolution, and load sequentially');
 assert.ok(appSource.includes('window.NexusStorageKey = STORAGE_KEY;'), 'expose the primary storage key for shared transactions');
 assert.ok(runtimeAssets.indexOf('workspace-sync-merge.js') >= 0 && runtimeAssets.indexOf('cloud-sync.js') > runtimeAssets.indexOf('workspace-sync-merge.js'), 'three-way merge engine must load before cloud sync runtime');
 assert.ok(runtimeAssets.indexOf('entity-delta-sync.js') >= 0 && runtimeAssets.indexOf('cloud-sync.js') > runtimeAssets.indexOf('entity-delta-sync.js'), 'the gated entity-delta transport must load before cloud sync without activating itself');
