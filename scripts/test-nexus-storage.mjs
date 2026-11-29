@@ -3544,78 +3544,9 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.equal(reloadedQueue.getPending(reloaded.context.window.localStorage,ownerA).operationId,
     retryOutbox.operations[0].operationId,'legacy snapshot compatibility must survive reload');
 
-  // Exercise the hard 100-operation bound and dependency closure. A pending
-  // predecessor referenced by an attempted operation must not be discarded.
-  const stateC=makeState('topic-C','C0'),featuresC=makeFeatures();
-  const reloadedStorage=reloaded.context.window.localStorage;
-  const switchC=await switchOwner(reloaded.api,reloadedStorage,ownerC,stateC,featuresC);
-  assert.ok(switchC.projection&&switchC.projection.generation);
-  const c1State=clone(stateC);c1State.topics[0].name='C1';
-  const c1=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerC,c1State,featuresC,[
-    {collection:'topics',id:'topic-C',operation:'put',position:0,value:c1State.topics[0]}
-  ],false);
-  const c1Key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c1.result.operation.operationId;
-  const c1Envelope=clone(getReloadedOutboxRows().get(c1Key));
-  assert.ok(c1Envelope,'the first bounded-queue operation must be durable');
-  getReloadedOutboxRows().set(c1Envelope.key,{...c1Envelope,deliveryState:'in_flight',attemptCount:1});
-  idb.sortedKeys.delete(getReloadedOutboxRows());
-  const c2State=clone(c1State);c2State.topics[0].name='C2';
-  const c2=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerC,c2State,featuresC,[
-    {collection:'topics',id:'topic-C',operation:'put',position:0,value:c2State.topics[0]}
-  ],false);
-  const c2Key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c2.result.operation.operationId;
-  const c2Envelope=clone(getReloadedOutboxRows().get(c2Key));
-  assert.ok(c2Envelope,'the second bounded-queue operation must be durable');
-  assert.deepEqual(c2Envelope.dependsOn,[c1.result.operation.operationId],
-    'a new operation must depend on the earlier attempted operation rather than superseding it');
-  getReloadedOutboxRows().set(c2Envelope.key,{...c2Envelope,deliveryState:'in_flight',attemptCount:1});
-  idb.sortedKeys.delete(getReloadedOutboxRows());
-  let previousState=c2State;
-  const commitCWithoutProjectionSync=async state=>{
-    const staged=stageWorkspaceCommit(reloaded.api,reloadedQueue,reloadedStorage,ownerC,state,featuresC,[
-      {collection:'topics',id:'topic-C',operation:'put',position:0,value:state.topics[0]}
-    ],false);
-    await staged.result.durablePromise;
-    return staged.result;
-  };
-  const c3State=clone(previousState);c3State.topics[0].name='C3';
-  const c3=await commitCWithoutProjectionSync(c3State);
-  const c3Envelope=getReloadedOutboxRows().get('workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c3.operation.operationId);
-  assert.ok(c3Envelope);
-  assert.deepEqual(c3Envelope.dependsOn.slice().sort(),
-    [c1.result.operation.operationId,c2.result.operation.operationId].sort(),
-    'the full dependency closure, including a pending predecessor of an attempted operation, must be retained');
-  getReloadedOutboxRows().set(c3Envelope.key,{...c3Envelope,deliveryState:'in_flight',attemptCount:1});
-  idb.sortedKeys.delete(getReloadedOutboxRows());
-  previousState=c3State;
-  for(let sequence=4;sequence<=100;sequence++){
-    const next=clone(previousState);next.topics[0].name='C'+sequence;
-    const result=await commitCWithoutProjectionSync(next);
-    const key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+result.operation.operationId;
-    const row=getReloadedOutboxRows().get(key);
-    assert.ok(row,'every operation up to the hard queue bound must be persisted');
-    getReloadedOutboxRows().set(key,{...row,deliveryState:'in_flight',attemptCount:1});
-    idb.sortedKeys.delete(getReloadedOutboxRows());
-    previousState=next;
-  }
-  const capRows=Array.from(getReloadedOutboxRows().values()).filter(item=>item&&item.kind==='workspace-operation'&&item.ownerId===ownerC);
-  assert.equal(capRows.length,100,'the workspace operation queue must never exceed 100 unresolved operations');
-  const overflowState=clone(previousState);overflowState.topics[0].name='C101 must not commit';
-  const overflow=stageWorkspaceCommit(reloaded.api,reloadedQueue,reloadedStorage,ownerC,overflowState,featuresC,[
-    {collection:'topics',id:'topic-C',operation:'put',position:0,value:overflowState.topics[0]}
-  ],false);
-  await assert.rejects(overflow.result.durablePromise,/transaction|abort/i,
-    'a save that would exceed the protected dependency bound must fail closed');
-  const afterOverflow=await reloaded.api.getWorkspace(ownerC);
-  assert.equal(afterOverflow.state.topics[0].name,previousState.topics[0].name,
-    'queue-bound failure must roll back the new workspace snapshot');
-  const afterOverflowRows=Array.from(getReloadedOutboxRows().values()).filter(item=>item&&item.kind==='workspace-operation'&&item.ownerId===ownerC);
-  assert.equal(afterOverflowRows.length,100,'queue-bound failure must preserve every existing operation');
-  assert.ok(afterOverflowRows.some(item=>item.operationId===c1.result.operation.operationId),
-    'an unattempted dependency must not be discarded');
-  assert.ok(afterOverflowRows.some(item=>item.operationId===c2.result.operation.operationId),
-    'an attempted operation must not be discarded');
-
+  // Run the supported-save matrix before the intentional queue-overflow rejection.
+  // The overflow test is the final write in this Fake IndexedDB fixture because its
+  // fail-closed 101st operation deliberately leaves a retry candidate in memory.
   // DLA-10B save-path matrix: the UI's topic edits, Study Hub writes, imports,
   // Undo/reset replacements and supported bulk deltas must all resolve to the same
   // owner-scoped snapshot + legacy queue + versioned envelope transaction.
@@ -3720,5 +3651,78 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   await assertSavePath('bulk topic/history delete',bulkDelete,bulkDeletedState,resetFeatures,
     ['topics:topic-D-bulk-2:delete','history:history-D-bulk:delete'],false);
   console.log('DLA-10B save-path matrix passed: topic edit, review/history pair, Study Hub, CSV/JSON imports, Undo, reset, bulk update/delete, and exact snapshot/queue/envelope binding.');
+
+  // Exercise the hard 100-operation bound and dependency closure. A pending
+  // predecessor referenced by an attempted operation must not be discarded.
+  const stateC=makeState('topic-C','C0'),featuresC=makeFeatures();
+  const reloadedStorage=reloaded.context.window.localStorage;
+  const switchC=await switchOwner(reloaded.api,reloadedStorage,ownerC,stateC,featuresC);
+  assert.ok(switchC.projection&&switchC.projection.generation);
+  const c1State=clone(stateC);c1State.topics[0].name='C1';
+  const c1=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerC,c1State,featuresC,[
+    {collection:'topics',id:'topic-C',operation:'put',position:0,value:c1State.topics[0]}
+  ],false);
+  const c1Key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c1.result.operation.operationId;
+  const c1Envelope=clone(getReloadedOutboxRows().get(c1Key));
+  assert.ok(c1Envelope,'the first bounded-queue operation must be durable');
+  getReloadedOutboxRows().set(c1Envelope.key,{...c1Envelope,deliveryState:'in_flight',attemptCount:1});
+  idb.sortedKeys.delete(getReloadedOutboxRows());
+  const c2State=clone(c1State);c2State.topics[0].name='C2';
+  const c2=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerC,c2State,featuresC,[
+    {collection:'topics',id:'topic-C',operation:'put',position:0,value:c2State.topics[0]}
+  ],false);
+  const c2Key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c2.result.operation.operationId;
+  const c2Envelope=clone(getReloadedOutboxRows().get(c2Key));
+  assert.ok(c2Envelope,'the second bounded-queue operation must be durable');
+  assert.deepEqual(c2Envelope.dependsOn,[c1.result.operation.operationId],
+    'a new operation must depend on the earlier attempted operation rather than superseding it');
+  getReloadedOutboxRows().set(c2Envelope.key,{...c2Envelope,deliveryState:'in_flight',attemptCount:1});
+  idb.sortedKeys.delete(getReloadedOutboxRows());
+  let previousState=c2State;
+  const commitCWithoutProjectionSync=async state=>{
+    const staged=stageWorkspaceCommit(reloaded.api,reloadedQueue,reloadedStorage,ownerC,state,featuresC,[
+      {collection:'topics',id:'topic-C',operation:'put',position:0,value:state.topics[0]}
+    ],false);
+    await staged.result.durablePromise;
+    return staged.result;
+  };
+  const c3State=clone(previousState);c3State.topics[0].name='C3';
+  const c3=await commitCWithoutProjectionSync(c3State);
+  const c3Envelope=getReloadedOutboxRows().get('workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c3.operation.operationId);
+  assert.ok(c3Envelope);
+  assert.deepEqual(c3Envelope.dependsOn.slice().sort(),
+    [c1.result.operation.operationId,c2.result.operation.operationId].sort(),
+    'the full dependency closure, including a pending predecessor of an attempted operation, must be retained');
+  getReloadedOutboxRows().set(c3Envelope.key,{...c3Envelope,deliveryState:'in_flight',attemptCount:1});
+  idb.sortedKeys.delete(getReloadedOutboxRows());
+  previousState=c3State;
+  for(let sequence=4;sequence<=100;sequence++){
+    const next=clone(previousState);next.topics[0].name='C'+sequence;
+    const result=await commitCWithoutProjectionSync(next);
+    const key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+result.operation.operationId;
+    const row=getReloadedOutboxRows().get(key);
+    assert.ok(row,'every operation up to the hard queue bound must be persisted');
+    getReloadedOutboxRows().set(key,{...row,deliveryState:'in_flight',attemptCount:1});
+    idb.sortedKeys.delete(getReloadedOutboxRows());
+    previousState=next;
+  }
+  const capRows=Array.from(getReloadedOutboxRows().values()).filter(item=>item&&item.kind==='workspace-operation'&&item.ownerId===ownerC);
+  assert.equal(capRows.length,100,'the workspace operation queue must never exceed 100 unresolved operations');
+  const overflowState=clone(previousState);overflowState.topics[0].name='C101 must not commit';
+  const overflow=stageWorkspaceCommit(reloaded.api,reloadedQueue,reloadedStorage,ownerC,overflowState,featuresC,[
+    {collection:'topics',id:'topic-C',operation:'put',position:0,value:overflowState.topics[0]}
+  ],false);
+  await assert.rejects(overflow.result.durablePromise,/transaction|abort/i,
+    'a save that would exceed the protected dependency bound must fail closed');
+  const afterOverflow=await reloaded.api.getWorkspace(ownerC);
+  assert.equal(afterOverflow.state.topics[0].name,previousState.topics[0].name,
+    'queue-bound failure must roll back the new workspace snapshot');
+  const afterOverflowRows=Array.from(getReloadedOutboxRows().values()).filter(item=>item&&item.kind==='workspace-operation'&&item.ownerId===ownerC);
+  assert.equal(afterOverflowRows.length,100,'queue-bound failure must preserve every existing operation');
+  assert.ok(afterOverflowRows.some(item=>item.operationId===c1.result.operation.operationId),
+    'an unattempted dependency must not be discarded');
+  assert.ok(afterOverflowRows.some(item=>item.operationId===c2.result.operation.operationId),
+    'an attempted operation must not be discarded');
+
   console.log('DLA-10B integrated durable saves, all supported app save paths, generation/cursor fencing, rollback, reload, A-B-A, deletion, dependency closure, and queue-bound regressions passed.');
 }
