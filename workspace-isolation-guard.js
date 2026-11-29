@@ -11,7 +11,7 @@
     const match=String(value||'').match(/^Account ID:\s*(\S+)\s*$/);
     return match?match[1]:'';
   }
-  function resolveWorkspaceLock(accountId,ownerId,statusText,lastAuthenticatedId,explicitOffline){
+  function resolveWorkspaceLock(accountId,ownerId,statusText,lastAuthenticatedId,explicitOffline,hydrationPending=false){
     const active=String(accountId||'').trim(),owner=String(ownerId||'').trim();
     const previous=String(lastAuthenticatedId||'').trim(),status=String(statusText||'');
     // An auth notification can be stale or can represent a real account switch.
@@ -19,6 +19,7 @@
     // when its previous owner marker still matches the last known session.
     if(/^account verification delayed$/i.test(status.trim()))return {locked:true,phase:'error'};
     if(active){
+      if(active===owner&&owner&&hydrationPending)return {locked:true,phase:'loading'};
       if(active===owner&&owner)return {locked:false,phase:'owned'};
       return {locked:true,phase:ERROR_STATUS.test(status)?'error':'loading'};
     }
@@ -75,7 +76,8 @@
       const explicitlyOffline=/your data stays on this device while signed out/i.test(accountTitle)||
         (/preview\/local copy.*cloud sync disabled/i.test(accountText)&&/separate Supabase test project/i.test(accountTitle));
       const statusText=status?String(status.textContent||''):'';
-      const decision=resolveWorkspaceLock(activeId,ownerId,statusText,lastAuthenticatedId,explicitlyOffline);
+      const decision=resolveWorkspaceLock(activeId,ownerId,statusText,lastAuthenticatedId,explicitlyOffline,
+        root.NexusWorkspaceHydrationPending===true);
       const diagnosticState=[decision.phase,!!activeId,!!ownerId,!!activeId&&activeId===ownerId].join('|');
       if(diagnosticState!==lastDiagnosticState&&root.NexusCloudSync&&
          typeof root.NexusCloudSync.noteWorkspaceGuardState==='function'){
@@ -143,6 +145,7 @@
     if(status)observer.observe(status,{childList:true,characterData:true,subtree:true});
     root.addEventListener('storage',refresh);
     root.addEventListener('nexus:workspace-owner-changed',refresh);
+    root.addEventListener('nexus:workspace-hydration-resolved',refresh);
     signOut.addEventListener('click',()=>{
       const button=doc.getElementById('cloudSignOutBtn');
       if(button&&!button.disabled)button.click();
