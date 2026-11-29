@@ -407,6 +407,14 @@
         markDeleteDiagnosticPhase('save:serialize-feature-state-storage');
         workspaceEntries.push({key:window.NexusFeatureStorageKey,value:featureSnapshot});
       }
+      const fsrsSettings=window.NexusFSRS?.settings?.();
+      if(fsrsSettings&&typeof fsrsSettings==='object'){
+        workspaceEntries.push({key:'nexus.fsrs.settings.v1',value:JSON.stringify(fsrsSettings)});
+      }
+      const fsrsCardsSnapshot=window.NexusGetFSRSCardsSnapshot?.();
+      if(typeof fsrsCardsSnapshot==='string'){
+        workspaceEntries.push({key:'nexus.fsrs.cards.v1',value:fsrsCardsSnapshot});
+      }
       const workspaceOwner=localStorage.getItem('nexus.cloud.last-user-id')||'';
       if(workspaceOwner&&(entityReplace||frozenEntityChanges?.length)){
         const entityRevisionKey=window.NexusStorage?.getWorkspaceEntityRevisionKey?.(workspaceOwner);
@@ -651,6 +659,7 @@
     // A review mutates one topic and prepends one history row. Capture only the
     // previous topic fields and history length instead of cloning 20+ MiB of data.
     undoState={kind:'review',value:state,topic,reviewId,historyLength:state.history.length,
+      fsrsBefore:topic.fsrs&&typeof topic.fsrs==='object'?{...topic.fsrs}:null,
       topicBefore:{lapses:topic.lapses,streak:topic.streak,lastReviewed:topic.lastReviewed,lastRating:topic.lastRating,
         intervalDays:topic.intervalDays,dueDate:topic.dueDate,reviewCount:topic.reviewCount}};
     armUndo(text);
@@ -660,6 +669,8 @@
     const pending=undoState;undoState=null;undoSilent=false;clearTimeout(undoTimer);undoTimer=null;
     if(pending.kind==='review'){
       state=pending.value;Object.assign(pending.topic,pending.topicBefore);
+      if(pending.fsrsBefore)pending.topic.fsrs={...pending.fsrsBefore};
+      else delete pending.topic.fsrs;
       if(state.history.length===pending.historyLength+1&&state.history[0]?.id===pending.reviewId)state.history.shift();
       else state.history=state.history.filter(entry=>String(entry&&entry.id||'')!==String(pending.reviewId));
     }else if(pending.kind==='state-reference'){
@@ -1131,7 +1142,11 @@
     const note=$('reviewNote').value.trim();
     const finalNote=[note,customDueInput?`[Custom next: ${customDueInput}]`:'' ].filter(Boolean).join(' ');
     const reviewEntry={id:makeId('history'),topicId:t.id,streamId:stream?.id||'',subjectId:subject?.id||'',streamName:d.stream,subjectName:d.subject,topicName:t.name,reviewedAt:reviewed,rating,intervalDays:days,dueDate:due,note:finalNote};
+    const fsrsReview=window.NexusFSRS&&typeof window.NexusFSRS.review==='function'
+      ?window.NexusFSRS.review(t,rating,new Date()):null;
+    if(fsrsReview&&customDueInput)fsrsReview.fsrs.due=customDueInput;
     startUndoReview('Review recorded.',t,reviewEntry.id);
+    if(fsrsReview)t.fsrs=fsrsReview.fsrs;
     if(rating===1)t.lapses=(t.lapses||0)+1;
     t.streak=rating>=3?(t.streak||0)+1:0;
     t.lastReviewed=reviewed;t.lastRating=rating;t.intervalDays=days;t.dueDate=due;t.reviewCount=(t.reviewCount||0)+1;
