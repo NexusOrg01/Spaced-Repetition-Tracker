@@ -60,11 +60,12 @@
         });
       }
       window.NexusDeleteDiagnosticPhase?.('hub:save:offline-queue-commit');
-      window.NexusOfflineSyncQueue.commitWorkspace(localStorage,workspaceEntries,{state,featureState:fsState},{
+      const queueCommit=window.NexusOfflineSyncQueue.commitWorkspace(localStorage,workspaceEntries,{state,featureState:fsState},{
         returnOperationPayload:false,entityChanges:frozenEntityChanges,
         trackerRoot:window.NexusGetTrackerEntityRootForCommit?.(state)||null,
         featureRoot,replaceEntities:frozenEntityChanges===null
       });
+      if(owner&&(!queueCommit||queueCommit.queued!==true))throw new Error('Owner-scoped Study Hub operation was not queued; the save was not accepted.');
       const storage=window.NexusStorage;
       let durableFlush=null;
       if(storage&&typeof storage.isEnabled==='function'&&storage.isEnabled()&&typeof storage.flush==='function'){
@@ -1907,6 +1908,7 @@
     const iStream=idx('stream','stream name','course'),iSub=idx('subject','subject name'),iName=idx('topic','lesson','topic name','lesson name');
     if(iName<0)throw new Error('CSV requires a Topic or Lesson column.');
     if(!window.NexusBackupRestoreUtils||typeof window.NexusBackupRestoreUtils.commitLocalStorageAtomically!=='function'||!window.NexusStorageKey)throw new Error('Safe local storage support is unavailable. No data was changed.');
+    const owner=localStorage.getItem('nexus.cloud.last-user-id')||'';
     const nextState=clone(state);
     let added=0,dupes=0,invalid=0;
     const streamMap=new Map(nextState.streams.map(x=>[x.name.toLocaleLowerCase(),x]));
@@ -1949,11 +1951,12 @@
     const revisionEntry=window.NexusWorkspaceEntityRevisionEntry?.();
     if(revisionEntry)entries.push(revisionEntry);
     const nextFeatures=window.NexusGetFeatureState?window.NexusGetFeatureState():{};
-    window.NexusOfflineSyncQueue.commitWorkspace(localStorage,entries,
+    const queueCommit=window.NexusOfflineSyncQueue.commitWorkspace(localStorage,entries,
       {state:nextState,featureState:nextFeatures},
       {returnOperationPayload:false,entityChanges:null,
         trackerRoot:window.NexusGetTrackerEntityRootForCommit?.(nextState)||null,
         featureRoot:window.NexusGetFeatureEntityRootForCommit?.(nextFeatures)||null,replaceEntities:true});
+    if(owner&&(!queueCommit||queueCommit.queued!==true))throw new Error('Owner-scoped CSV import operation was not queued; the import was not accepted.');
     const storage=window.NexusStorage;
     if(storage&&typeof storage.isEnabled==='function'&&storage.isEnabled()&&typeof storage.flush==='function'){
       await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());
@@ -1979,6 +1982,7 @@
   window.NexusExportFullBackup=fullBackup;
   async function restoreOrMerge(file){
     if(!file)return;
+    const owner=localStorage.getItem('nexus.cloud.last-user-id')||'';
     let committed=false;
     try{
       if(String(file.name||'').toLowerCase().endsWith('.csv')){await importTopicCsv(file);return;}
@@ -2028,11 +2032,12 @@
       ];
       const revisionEntry=window.NexusWorkspaceEntityRevisionEntry?.();
       if(revisionEntry)entries.push(revisionEntry);
-      window.NexusOfflineSyncQueue.commitWorkspace(localStorage,entries,
+      const queueCommit=window.NexusOfflineSyncQueue.commitWorkspace(localStorage,entries,
         {state:nextState,featureState:nextFeatures},
         {archivePending:mode==='REPLACE',reason:'manual-restore-replace',returnOperationPayload:false,
           entityChanges:null,trackerRoot:window.NexusGetTrackerEntityRootForCommit?.(nextState)||null,
           featureRoot:window.NexusGetFeatureEntityRootForCommit?.(nextFeatures)||null,replaceEntities:true});
+      if(owner&&(!queueCommit||queueCommit.queued!==true))throw new Error('Owner-scoped backup restore operation was not queued; the restore was not accepted.');
       const storage=window.NexusStorage;
       if(storage&&typeof storage.isEnabled==='function'&&storage.isEnabled()&&typeof storage.flush==='function'){
         await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());
@@ -2313,11 +2318,12 @@ Reconstructed: ${recalled||'Not recorded.'}`,fix:gaps||'No specific gap recorded
       ];
       const revisionEntry=window.NexusWorkspaceEntityRevisionEntry?.(owner);
       if(revisionEntry)entries.push(revisionEntry);
-      queue.commitWorkspace(localStorage,entries,{state:resetState,featureState:resetFeatures},{
+      const resetCommit=queue.commitWorkspace(localStorage,entries,{state:resetState,featureState:resetFeatures},{
         archivePending:true,reason:'manual-reset',returnOperationPayload:false,entityChanges:null,
         trackerRoot:window.NexusGetTrackerEntityRootForCommit?.(resetState)||null,
         featureRoot:window.NexusGetFeatureEntityRootForCommit?.(resetFeatures)||null,replaceEntities:true
       });
+      if(owner&&(!resetCommit||resetCommit.queued!==true))throw new Error('Owner-scoped workspace reset operation was not queued; the reset was not accepted.');
       const storage=window.NexusStorage;
       if(storage&&typeof storage.isEnabled==='function'&&storage.isEnabled()&&typeof storage.flush==='function'){
         await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());
