@@ -15,9 +15,8 @@ function productionDeltaClientGateOpen(){
 }
 const SYNC_DIAG_ENABLED=(()=>{try{const requested=new URLSearchParams(location.search).get('nexusSyncDiag')==='1';if(requested){localStorage.setItem('nexus.syncdiag.enabled','1');sessionStorage.setItem('nexus.syncdiag.enabled','1');}return requested||localStorage.getItem('nexus.syncdiag.enabled')==='1'||sessionStorage.getItem('nexus.syncdiag.enabled')==='1';}catch(_){return false;}})();
 const SYNC_DIAG_KEY='nexus.syncdiag.session.v1';
-// Initialization wraps the upload/recovery scope. Keep its outer deadline beyond
-// the per-sync deadline so a large but valid IndexedDB recovery is not cancelled
-// by the shorter login/initialization budget while its UI remains interactive.
+// Individual network and comparison operations keep their own deadlines. Long local
+// recovery is session-scoped by performUpload and must not inherit an aggregate timer.
 const SYNC_REQUEST_TIMEOUT_MS=180000,SESSION_INITIALIZATION_TIMEOUT_MS=240000,
  SUPABASE_AUTH_REQUEST_TIMEOUT_MS=15000,SUPABASE_DATA_REQUEST_TIMEOUT_MS=60000,
  WORKSPACE_COMPARE_TIMEOUT_MS=60000,LOCAL_RECOVERY_TIMEOUT_MS=45000,
@@ -53,7 +52,12 @@ function createSyncAbortScope(parentSignal,timeoutMs=SYNC_REQUEST_TIMEOUT_MS){
   }
   if(abortReject)abortReject(reason||syncCancelledError());
  }
- const onParentAbort=()=>abort(syncCancelledError());
+ const onParentAbort=()=>{
+  const reason=inheritedSignal&&inheritedSignal.reason;
+  const knownNexusReason=reason instanceof Error&&typeof reason.code==='string'&&
+   /^NEXUS_[A-Z0-9_]+$/.test(reason.code);
+  abort(knownNexusReason?reason:syncCancelledError());
+ };
  if(inheritedSignal){
   if(inheritedSignal.aborted)onParentAbort();
   else inheritedSignal.addEventListener('abort',onParentAbort,{once:true});
@@ -2838,7 +2842,12 @@ async function performUpload(){
  async function assertUploadOwner(){await assertActiveUser(uploadUserId,uploadEpoch);if(localStorage.getItem(OWNER_KEY)!==uploadUserId)throw syncCancelledError('The local workspace owner changed during sync.');}
  if(localStorage.getItem(OWNER_KEY)!==uploadUserId){ready=false;status('Account queue paused');say('The active account does not own this local workspace. No cloud write was attempted. Reconnect to the correct account.');return false;}
  cloudVerificationStarted=true;syncing=true;syncingEpoch=uploadEpoch;setUploadInProgressStatus();startSyncVerificationWatchdog(uploadUserId);syncDiag('upload-start',diagnosticWorkspace(),{hasQueue:!!window.NexusOfflineSyncQueue});
- const uploadScope=createSyncAbortScope();activeUploadScope=uploadScope;
+ // Full local recovery can take several minutes on a large first-time restore. Keep
+ // it alive for the authenticated session rather than an initialization/upload timer;
+ // bounded Supabase requests and comparisons still retain their individual limits.
+ const uploadScope=createSyncAbortScope(
+  sessionAbortController&&sessionAbortController.signal,0
+ );activeUploadScope=uploadScope;
  let uploaded=false,retryReconcileAfterConflict=false,attemptedPayload=null,attemptedOperationId=null,attemptedBase=null,attemptedPriorStamp=null;
  const queue=window.NexusOfflineSyncQueue;
  try{
