@@ -2007,6 +2007,16 @@ async function acknowledgeWorkspaceOperationsFromDelta(ownerId,expectedCursor,pa
   if(!projection||projection.ok!==true)
    return {ok:false,reason:projection&&projection.reason||'workspace_entity_projection_not_current'};
  }
+ // Snapshot recovery can atomically replace the active entity generation while
+ // preserving unattempted workspace-operation envelopes. Rebind only those
+ // proof-safe envelopes to the newly verified generation before reading/acking
+ // them; attempted or dependency-broken envelopes remain fail-closed.
+ if(typeof storage.bindWorkspacePendingOperations==='function'){
+  const binding=await storage.bindWorkspacePendingOperations(ownerId);
+  await assertActiveUser(ownerId,operationEpoch);
+  if(!binding||binding.ok!==true)
+   return {ok:false,reason:binding&&binding.reason||'workspace_operation_generation_binding_failed'};
+ }
  const pending=await storage.readWorkspacePendingOperations(ownerId,100);
  await assertActiveUser(ownerId,operationEpoch);
  if(!pending||pending.ok!==true)
