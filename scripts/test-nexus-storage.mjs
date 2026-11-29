@@ -3777,3 +3777,136 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
 
   console.log('DLA-10B integrated durable saves, all supported app save paths, generation/cursor fencing, rollback, reload, A-B-A, deletion, dependency closure, and queue-bound regressions passed.');
 }
+
+
+// DLA-10D: startup must not scan every entity row before auth resolution. A Delta
+// transaction marks a possibly stale compatibility snapshot atomically; only the
+// authenticated target owner can recover that generation, and the isolation guard
+// remains locked until the exact snapshot commit clears its marker.
+{
+  const ownerA='dla10d-active-owner-a',ownerB='dla10d-returning-owner-b';
+  const stateFor=(owner,name)=>({
+    schema:3,streams:[{id:'stream-'+owner,name:'Commerce'}],
+    subjects:[{id:'subject-'+owner,streamId:'stream-'+owner,name:'Accounting'}],
+    topics:[{id:'topic-'+owner,subjectId:'subject-'+owner,name}],
+    history:[],exams:[],settings:{}
+  });
+  const featuresFor=()=>({version:1,journal:[],papers:[],goals:[],studyLogs:[]});
+  const stateA=stateFor(ownerA,'Account A topic'),featuresA=featuresFor();
+  const stateB=stateFor(ownerB,'Account B original topic'),featuresB=featuresFor();
+  const native=new MemoryStorage([
+    ['recall.study.tracker.v1',JSON.stringify(stateA)],
+    ['recall.study.features.v1',JSON.stringify(featuresA)],
+    ['nexus.cloud.last-user-id',ownerA]
+  ]);
+  const idb=new FakeIndexedDB();
+  const first=loadApi(makeWindow(native,idb));
+  assert.equal(await first.api.bootstrap(),true,'DLA-10D storage fixture should bootstrap');
+  await first.api.migrateWorkspaceEntities(ownerA,stateA,featuresA,
+    {expectedRevision:first.api.getStatus().revision});
+  await first.api.commitLocalStorageEntries([
+    {key:'nexus.cloud.last-user-id',value:ownerB},
+    {key:'recall.study.tracker.v1',value:JSON.stringify(stateB)},
+    {key:'recall.study.features.v1',value:JSON.stringify(featuresB)}
+  ],{workspaceOperations:[]});
+  await first.api.migrateWorkspaceEntities(ownerB,stateB,featuresB,
+    {expectedRevision:first.api.getStatus().revision});
+  const cursorReady=await first.api.initializeWorkspaceEntityDeltaCursor(
+    ownerB,0,'dla10d-account-b-snapshot',true);
+  assert.equal(cursorReady.ok,true,'the target account should have a verified Delta cursor');
+
+  let failAfterDeltaCommit=false;
+  idb.onWriteTransactionComplete=storeNames=>{
+    if(!failAfterDeltaCommit&&storeNames.includes('workspaces')&&
+       storeNames.includes('migrationMeta')&&storeNames.includes('outbox')){
+      failAfterDeltaCommit=true;
+      idb.failNextWrite=true;
+    }
+  };
+  const deltaResult=await first.api.applyWorkspaceEntityDeltaGroup(ownerB,{
+    revision:1,operation_id:'dla10d-remote-topic-update',
+    changes:[{collection:'topics',id:'topic-'+ownerB,operation:'put',position:0,
+      value:{id:'topic-'+ownerB,subjectId:'subject-'+ownerB,name:'Account B recovered topic'}}]
+  },0,1);
+  idb.onWriteTransactionComplete=null;
+  assert.equal(failAfterDeltaCommit,true,'the crash fixture must fail after the Delta transaction commits');
+  assert.equal(deltaResult.ok,false,'compatibility refresh failure must not be reported as a completed Delta apply');
+  assert.equal(deltaResult.reason,'compatibility_snapshot_refresh_failed');
+  const db=idb.databases.get('nexus-workspace-v1');
+  const markerKey='workspace-entity-compatibility-hydration:'+encodeURIComponent(ownerB);
+  const marker=db.stores.get('migrationMeta').get(markerKey);
+  assert.ok(marker&&marker.ownerId===ownerB&&marker.generation,
+    'the atomic Delta commit must leave an owner/generation recovery marker');
+  assert.equal(first.context.window.NexusWorkspaceHydrationPending,true,
+    'a failed compatibility refresh must lock the stale current account');
+  assert.equal((await first.api.getWorkspace(ownerB)).state.topics[0].name,'Account B original topic',
+    'a failed compatibility write must leave the old compatibility snapshot detectable');
+
+  const cachedA=await first.api.getWorkspace(ownerA);
+  await first.api.commitLocalStorageEntries([
+    {key:'nexus.cloud.last-user-id',value:ownerA},
+    {key:'recall.study.tracker.v1',value:JSON.stringify(cachedA.state)},
+    {key:'recall.study.features.v1',value:JSON.stringify(cachedA.featureState)}
+  ],{workspaceOperations:[]});
+  assert.equal(first.context.window.NexusWorkspaceHydrationPending,false,
+    'switching to an account without a pending marker must release the owner-specific startup lock');
+  assert.equal(await first.api.readWorkspaceEntities(ownerB),null,
+    'the inactive account projection must remain inaccessible through the ordinary reader');
+
+  idb.rangeQueries=[];
+  const reloaded=loadApi(makeWindow(native,idb));
+  assert.equal(await reloaded.api.bootstrap(),true,'reload should initialize from the local owner snapshot');
+  assert.equal(reloaded.context.window.NexusWorkspaceHydrationPending,false,
+    'an inactive account marker must not lock the active account workspace');
+  assert.equal(idb.rangeQueries.filter(query=>query.store==='workspaces').length,0,
+    'ordinary durable-storage bootstrap must not scan paged entity records before auth resolves the target owner');
+
+  const recovery=await reloaded.api.recoverPendingWorkspaceCompatibility(ownerB);
+  assert.equal(recovery.ok,true,'authenticated recovery should verify the pending target generation');
+  assert.equal(recovery.pending,true);
+  assert.equal(recovery.state.topics[0].name,'Account B recovered topic',
+    'recovery must return the Delta-committed target account rather than its stale JSON snapshot');
+  assert.equal(await reloaded.api.readWorkspaceEntities(ownerB),null,
+    'the regular entity reader must still hide the other account while A is active');
+
+  // Selecting B with its old snapshot must retain the isolation lock until the exact
+  // generation proof replaces it, even though the authenticated account now matches.
+  await reloaded.api.commitLocalStorageEntries([
+    {key:'nexus.cloud.last-user-id',value:ownerB},
+    {key:'recall.study.tracker.v1',value:JSON.stringify(stateB)},
+    {key:'recall.study.features.v1',value:JSON.stringify(featuresB)}
+  ],{workspaceOperations:[]});
+  assert.equal(reloaded.context.window.NexusWorkspaceHydrationPending,true,
+    'the same-account stale snapshot must remain hidden while its entity generation is recovered');
+  assert.equal((await reloaded.api.readWorkspaceEntities(ownerB)).state.topics[0].name,
+    'Account B recovered topic',
+    'the active account may read its own verified projection during recovery');
+  const trackerJson=JSON.stringify(recovery.state),featureJson=JSON.stringify(recovery.featureState);
+  await reloaded.api.commitLocalStorageEntries([
+    {key:'nexus.cloud.last-user-id',value:ownerB},
+    {key:'recall.study.tracker.v1',value:trackerJson},
+    {key:'recall.study.features.v1',value:featureJson}
+  ],{workspaceHydrationRecovery:{
+    ...recovery.proof,trackerSnapshotJson:trackerJson,featureSnapshotJson:featureJson
+  }});
+  assert.equal(db.stores.get('migrationMeta').get(markerKey),undefined,
+    'the exact recovery proof must clear the pending marker in the snapshot transaction');
+  assert.equal(reloaded.context.window.NexusWorkspaceHydrationPending,false,
+    'the isolation lock may clear only after the durable snapshot transaction succeeds');
+  const restoredB=await reloaded.api.getWorkspace(ownerB);
+  assert.equal(restoredB.ownerId,ownerB);
+  assert.equal(restoredB.state.topics[0].name,'Account B recovered topic');
+  const projectionReady=await reloaded.api.getWorkspaceEntityProjectionReadiness(ownerB);
+  assert.equal(projectionReady.ready,true,
+    'snapshot recovery must preserve the workspace revision and keep the entity generation current');
+  const bootstrapSource=readFileSync(resolve(root,'nexus-app-bootstrap.js'),'utf8');
+  assert.match(bootstrapSource,/NexusStorage\.bootstrap\(\)/);
+  assert.doesNotMatch(bootstrapSource,/hydrateEntities:\s*true/);
+  const cloudSource=readFileSync(resolve(root,'cloud-sync.js'),'utf8');
+  assert.match(cloudSource,/recoverPendingWorkspaceCompatibility/);
+  assert.match(cloudSource,/workspaceHydrationRecovery/);
+  const guardSource=readFileSync(resolve(root,'workspace-isolation-guard.js'),'utf8');
+  assert.match(guardSource,/NexusWorkspaceHydrationPending/);
+  assert.match(guardSource,/nexus:workspace-hydration-resolved/);
+  console.log('DLA-10D instant startup, crash recovery, and A-B account-isolation regressions passed.');
+}
