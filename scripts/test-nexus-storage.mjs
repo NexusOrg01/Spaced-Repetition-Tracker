@@ -3555,6 +3555,8 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.equal(reloadedQueue.getPending(reloaded.context.window.localStorage,ownerA).operationId,
     retryOutbox.operations[0].operationId,'legacy snapshot compatibility must survive reload');
   const beforeOperationAcknowledgement=await reloaded.api.getWorkspace(ownerA);
+  assert.equal(Number(retryOutbox.operations[0].storageRevision),Number(beforeOperationAcknowledgement.revision),
+    'each durable workspace operation must be stamped with the committed IndexedDB workspace revision');
   const refusedAcknowledgement=await reloaded.api.acknowledgeWorkspacePendingOperations(ownerA,{
     mode:'snapshot',workspaceRevision:beforeOperationAcknowledgement.workspaceRevision,
     storageRevision:beforeOperationAcknowledgement.revision,

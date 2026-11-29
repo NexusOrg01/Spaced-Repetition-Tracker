@@ -1948,13 +1948,15 @@ async function acknowledgeWorkspaceOperationsFromSnapshot(ownerId,remoteReadback
  if(!verified||!verified.payload||typeof verified.updated_at!=='string'||!verified.updated_at||
     !(await sameWorkspace(verified.payload,local,parentSignal)))
   return {ok:false,reason:'workspace_operation_snapshot_readback_mismatch'};
- const hasStorageRevision=Number.isSafeInteger(Number(latest.storageRevision))&&
+ const hasStorageRevision=latest.storageRevision!==undefined&&latest.storageRevision!==null&&
+  Number.isSafeInteger(Number(latest.storageRevision))&&
   Number(latest.storageRevision)===Number(durableWorkspace.revision);
- if(!hasStorageRevision&&latest.storageRevision!==undefined)
+ if(!hasStorageRevision&&latest.storageRevision!==undefined&&latest.storageRevision!==null)
   return {ok:false,reason:'workspace_operation_latest_revision_unavailable'};
  await assertActiveUser(ownerId,operationEpoch);
  const acknowledged=await storage.acknowledgeWorkspacePendingOperations(ownerId,{
-  mode:'snapshot',workspaceRevision:Number(durableWorkspace.workspaceRevision),
+  mode:'snapshot',workspaceRevision:Number(durableWorkspace.workspaceRevision!==null&&durableWorkspace.workspaceRevision!==undefined
+    ?durableWorkspace.workspaceRevision:durableWorkspace.revision),
   storageRevision:Number(durableWorkspace.revision),latestOperationId:latest.operationId,
   latestRequestHash:latest.requestHash,latestSequence:Number(latest.sequence),
   snapshotUpdatedAt:verified.updated_at,
@@ -2021,13 +2023,15 @@ async function acknowledgeWorkspaceOperationsFromDelta(ownerId,expectedCursor,pa
     !Number.isSafeInteger(Number(latest.sequence))||
     !(await sameWorkspace(latest.payload,local,parentSignal)))
   return {ok:false,reason:'workspace_operation_latest_snapshot_mismatch'};
- const hasStorageRevision=Number.isSafeInteger(Number(latest.storageRevision))&&
+ const hasStorageRevision=latest.storageRevision!==undefined&&latest.storageRevision!==null&&
+  Number.isSafeInteger(Number(latest.storageRevision))&&
   Number(latest.storageRevision)===Number(durableWorkspace.revision);
- if(!hasStorageRevision&&latest.storageRevision!==undefined)
+ if(!hasStorageRevision&&latest.storageRevision!==undefined&&latest.storageRevision!==null)
   return {ok:false,reason:'workspace_operation_latest_revision_unavailable'};
  await assertActiveUser(ownerId,operationEpoch);
  const acknowledgement=await storage.acknowledgeWorkspacePendingOperations(ownerId,{
-  mode:'delta',workspaceRevision:Number(durableWorkspace.workspaceRevision),
+  mode:'delta',workspaceRevision:Number(durableWorkspace.workspaceRevision!==null&&durableWorkspace.workspaceRevision!==undefined
+    ?durableWorkspace.workspaceRevision:durableWorkspace.revision),
   storageRevision:Number(durableWorkspace.revision),latestOperationId:latest.operationId,
   latestRequestHash:latest.requestHash,latestSequence:Number(latest.sequence),
   snapshotUpdatedAt:cursor.snapshotUpdatedAt,serverRevision:Number(cursor.publishRevision),

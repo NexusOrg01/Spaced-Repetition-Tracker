@@ -1992,7 +1992,7 @@
           previousSequence=Number(row.sequence);
         }
         const latest=sorted[sorted.length-1];
-        const latestStorageRevisionMatches=latest&&latest.storageRevision!==undefined
+        const latestStorageRevisionMatches=latest&&latest.storageRevision!==undefined&&latest.storageRevision!==null
           ?Number(latest.storageRevision)===currentStorageRevision
           :proof.legacyStorageRevisionVerified===true;
         if(!latest||latest.operationId!==proof.latestOperationId||
@@ -4543,7 +4543,7 @@
       const workspaces = tx.objectStore(WORKSPACES);
       const outbox = tx.objectStore('outbox');
       const migrationMeta = tx.objectStore('migrationMeta');
-      const persistWorkspaceOperations = onComplete => {
+      const persistWorkspaceOperations = (storageRevision,onComplete) => {
         if(!preparedWorkspaceOperations.length){onComplete();return;}
         let remaining=preparedWorkspaceOperations.length,failed=false;
         const complete=()=>{remaining--;if(remaining===0&&!failed)onComplete();};
@@ -4616,7 +4616,7 @@
                 supersededCount+=1+Math.max(0,Number(row.supersededOperationCount)||0);
               }
               const envelope={key,kind:'workspace-operation',recordVersion:1,protocolVersion:1,
-                ownerId:operation.ownerId,operationId:operation.operationId,storageRevision:nextRevision,
+                ownerId:operation.ownerId,operationId:operation.operationId,storageRevision,
                 operationType:operation.operationType,payloadVersion:operation.payloadVersion,
                 generation:operation.generation,workspaceRevision,
                 baseRevision:operation.baseRevision,targetRevision:null,sequence:operation.sequence,
@@ -4725,7 +4725,7 @@
                 workspaces.put(makeWorkspaceRow(
                   owner, tracker, featureState, nextRevision, nextWorkspaceRevision
                 ));
-                persistWorkspaceOperations(()=>set(nextRevision));
+                persistWorkspaceOperations(nextRevision,()=>set(nextRevision));
               };
               const proof=workspaceHydrationRecovery;
               if(!proof||proof.ownerId!==owner||
