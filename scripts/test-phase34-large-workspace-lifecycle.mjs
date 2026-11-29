@@ -939,9 +939,9 @@ try {
       } catch (error) {
         const rawMessage = String(error && error.message || error || '');
         const message = rawMessage
-          .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/gi, '[redacted-email]')
-          .replace(/\\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\\b/gi, '[redacted-id]')
-          .replace(/Bearer\\s+[^\\s]+/gi, 'Bearer [redacted]')
+          .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted-email]')
+          .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi, '[redacted-id]')
+          .replace(/Bearer\s+[^\s]+/gi, 'Bearer [redacted]')
           .slice(0, 200);
         console.error('DLA09_DELTA_SNAPSHOT_PUBLISH_ERROR=' + JSON.stringify({
           name: String(error && error.name || 'Error').slice(0, 48),
