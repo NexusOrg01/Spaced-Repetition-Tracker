@@ -42,6 +42,7 @@
     const signInEmail=doc.getElementById('workspaceIsolationSignInEmail');
     const details=doc.getElementById('workspaceIsolationDetails'),help=doc.getElementById('cloudHelpText');
     const app=doc.querySelector('.app');
+    const workspaceViews=app&&typeof app.querySelectorAll==='function'?Array.from(app.querySelectorAll('.view')):[];
     if(!account||!overlay||!heading||!message||!signOut||!signInGoogle||!signInEmail)return false;
     let lastDiagnosticState='';
     function isPreviewOrigin(){
@@ -95,9 +96,20 @@
       overlay.setAttribute('aria-hidden',String(!decision.locked));
       overlay.dataset.state=decision.phase;
       if(progress)progress.hidden=['error','offline-mismatch','offline-unassigned'].includes(decision.phase);
-      if(root.document.documentElement&&root.document.documentElement.dataset)
-        root.document.documentElement.dataset.workspaceAuth=decision.locked?'pending':'ready';
-      if(app)app.inert=decision.locked;
+      if(root.document.documentElement&&root.document.documentElement.dataset){
+        const html=root.document.documentElement;
+        html.dataset.workspaceAuth=decision.locked?'pending':'ready';
+        if(decision.locked)html.dataset.workspacePhase=decision.phase==='initializing'?'auth':decision.phase==='loading'?'local-owner':'auth';
+        else if(!['cloud-verification','synced'].includes(html.dataset.workspacePhase||''))html.dataset.workspacePhase='local-ready';
+      }
+      if(app){
+        app.inert=false;
+        if(typeof app.setAttribute==='function')app.setAttribute('aria-busy',String(decision.locked));
+      }
+      workspaceViews.forEach(view=>{
+        view.inert=decision.locked;
+        if(typeof view.setAttribute==='function')view.setAttribute('aria-hidden',String(decision.locked));
+      });
       if(decision.locked){
         signOut.hidden=!activeId;
         const showSignIn=decision.phase==='offline-mismatch'||decision.phase==='offline-unassigned'||
@@ -106,21 +118,21 @@
         signInEmail.hidden=!showSignIn;
         if(decision.phase==='offline-mismatch'){
           heading.textContent="This device's workspace belongs to another account";
-          message.textContent="You are signed out, but the last account used on this device does not own the saved workspace. Nexus is keeping that data hidden. Sign in to the account that owns this workspace, or reconnect and sign in again. No data has been merged or deleted.";
+          message.textContent="The app shell remains available. This device's saved workspace belongs to another account and stays hidden. Sign in to its owner or reconnect to retrieve the current account's workspace. No data has been merged or deleted.";
         }else if(decision.phase==='offline-unassigned'){
           heading.textContent='Workspace ownership could not be confirmed';
-          message.textContent='Sign-in ended before Nexus could associate this local workspace with an account. The data remains stored but hidden. Sign in again to complete account verification. Nexus will not expose or upload this workspace automatically.';
+          message.textContent='The app shell remains available. Sign in again to associate this local workspace with the correct account. The data remains stored and will not be exposed or uploaded automatically.';
         }else if(decision.phase==='error'){
-          heading.textContent='Account workspace is locked';
+          heading.textContent='Account workspace not verified';
           message.textContent=activeId
-            ?"Nexus could not verify this account's workspace. The previous workspace remains stored on this device and is hidden to protect account privacy. Nexus will retry when a connection is available. You can sign out, but another account's workspace will remain hidden."
-            :"Nexus could not confirm the signed-in account. Your saved workspace remains stored but hidden. Reconnect or sign in to continue. Nexus will not expose local data until the account state is confirmed.";
+            ?"The app shell remains available, but this account's study data stays hidden until ownership is verified. Nexus will retry when a connection is available. You can sign out without changing saved workspace data."
+            :"The app shell remains available while Nexus verifies the signed-in account. Local study data stays hidden until the account state is confirmed.";
         }else if(decision.phase==='initializing'){
-          heading.textContent='Checking account...';
-          message.textContent='Nexus is confirming the sign-in state before showing study data. Your saved workspace is temporarily hidden.';
+          heading.textContent='Starting Nexus...';
+          message.textContent='The app shell is ready. Nexus is confirming the sign-in state and resolving this account’s local workspace. Study data stays hidden until ownership is verified.';
         }else{
-          heading.textContent="Loading this account's workspace...";
-          message.textContent='Nexus is checking your account and loading the correct study workspace. Your previous workspace stays hidden until the correct account workspace is ready.';
+          heading.textContent="Restoring this account's workspace...";
+          message.textContent='The app shell and navigation remain available while Nexus loads the correct account workspace. Previous-account study data stays hidden until ownership is verified.';
         }
       }else{
         signOut.hidden=true;signInGoogle.hidden=true;signInEmail.hidden=true;
