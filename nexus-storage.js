@@ -599,6 +599,26 @@
   function entityDeltaCursorKey(ownerId){return 'workspace-entity-delta-cursor:'+encodeURIComponent(entityOwnerKey(ownerId));}
   function entityDeltaRecoveryKey(ownerId){return 'workspace-entity-delta-recovery:'+encodeURIComponent(entityOwnerKey(ownerId));}
   function entityDeltaRecoveryCompletedKey(ownerId){return 'workspace-entity-delta-recovery-completed:'+encodeURIComponent(entityOwnerKey(ownerId));}
+  function entityCompatibilityHydrationKey(ownerId){return 'workspace-entity-compatibility-hydration:'+encodeURIComponent(entityOwnerKey(ownerId));}
+  async function refreshWorkspaceHydrationPending(ownerId){
+    const owner=String(ownerId||'').trim();
+    let pending=false;
+    if(owner&&enabled&&database){
+      const marker=await transaction(['migrationMeta'],'readonly',(tx,set)=>{
+        const request=tx.objectStore('migrationMeta').get(entityCompatibilityHydrationKey(owner));
+        request.onsuccess=()=>set(request.result||null);
+      });
+      pending=!!(marker&&marker.ownerId===owner);
+    }
+    if(root){
+      root.NexusWorkspaceHydrationPending=pending;
+      if(typeof root.dispatchEvent==='function'&&typeof root.Event==='function'){
+        try{root.dispatchEvent(new root.Event('nexus:workspace-hydration-resolved'));}catch(_){}
+      }
+    }
+    return pending;
+  }
+
   function entityOwnerRecordPrefix(ownerId){return 'workspace-entity:'+encodeURIComponent(entityOwnerKey(ownerId))+':';}
   function entityRecordPrefix(ownerId,generation){return entityOwnerRecordPrefix(ownerId)+encodeURIComponent(generation)+':';}
   function entityOutboxPrefix(ownerId){return 'workspace-entity-change:'+encodeURIComponent(entityOwnerKey(ownerId))+':';}
@@ -1291,12 +1311,22 @@
     }
   }
   async function readWorkspaceEntities(ownerId,options={}){
-    const owner=entityOwnerKey(ownerId);
-    if(entityRemovalOwners.has(owner)||!enabled||!database||committedOwnerId!==owner)return null;
+    const owner=entityOwnerKey(ownerId),signal=options.signal||null,
+      allowAuthenticatedOwner=options.authenticatedOwnerRecovery===true;
+    const throwIfAborted=()=>{
+      if(!signal||!signal.aborted)return;
+      const error=signal.reason instanceof Error?signal.reason:new Error('The active account changed during local workspace recovery.');
+      if(!error.code)error.code='NEXUS_SYNC_CANCELLED';
+      throw error;
+    };
+    const ownerIsReadable=()=>allowAuthenticatedOwner||committedOwnerId===owner;
+    throwIfAborted();
+    if(entityRemovalOwners.has(owner)||!enabled||!database||!ownerIsReadable())return null;
     const manifest=await transaction(['migrationMeta'],'readonly',(tx,set)=>{
       const request=tx.objectStore('migrationMeta').get(entityManifestKey(owner));
       request.onsuccess=()=>set(request.result||null);
     });
+    throwIfAborted();
     const pending=options.pending===true;
     const generation=pending?manifest&&manifest.pendingGeneration:manifest&&manifest.activeGeneration;
     const recoveryIntentId=pending?String(options.recoveryIntentId||''):'';
@@ -1305,6 +1335,7 @@
     if(!manifest||manifest.status!=='ready'||!generation||
        (pending&&(!recoveryIntentId||manifest.pendingRecoveryIntentId!==recoveryIntentId)))return null;
     const workspaceRevision=await readWorkspaceRevision(owner);
+    throwIfAborted();
     if(!Number.isSafeInteger(workspaceRevision)||Number(sourceWorkspaceRevision)!==workspaceRevision)return null;
     const prefix=entityRecordPrefix(owner,generation),upper=prefix+'\uffff';
     const keyRangeFactory=root&&root.IDBKeyRange;
@@ -1313,12 +1344,14 @@
     const grouped=new Map(collections.map(collection=>[collection,[]]));
     let rowCountRead=0,trackerRoot=null,featureRoot=null,afterKey=null;
     while(true){
-      if(!enabled||committedOwnerId!==owner)return null;
+      throwIfAborted();
+      if(!enabled||!ownerIsReadable()||entityRemovalOwners.has(owner))return null;
       const range=keyRangeFactory.bound(afterKey?afterKey+'\u0000':prefix,upper);
       const page=await transaction([WORKSPACES],'readonly',(tx,set)=>{
         const request=tx.objectStore(WORKSPACES).getAll(range,ENTITY_BATCH_SIZE);
         request.onsuccess=()=>set(request.result||[]);
       });
+      throwIfAborted();
       for(const row of page){
         if(!row||row.entityRow!==true||row.ownerId!==owner||row.generation!==generation)continue;
         rowCountRead++;
@@ -1334,8 +1367,10 @@
       if(typeof afterKey!=='string'||!afterKey.startsWith(prefix))return null;
       await new Promise(resolve=>root.setTimeout(resolve,0));
     }
-    if(!enabled||committedOwnerId!==owner)return null;
+    throwIfAborted();
+    if(!enabled||!ownerIsReadable()||entityRemovalOwners.has(owner))return null;
     const finalManifest=await readEntityManifest(owner),finalWorkspaceRevision=await readWorkspaceRevision(owner);
+    throwIfAborted();
     const stillSelected=pending
       ?finalManifest&&finalManifest.pendingGeneration===generation&&finalManifest.pendingRecoveryIntentId===recoveryIntentId
       :finalManifest&&finalManifest.activeGeneration===generation;
@@ -1351,7 +1386,92 @@
     }
     return {ownerId:owner,generation,state:stateSnapshot,featureState:featureSnapshot,
       revision:pending?manifest.pendingSourceRevision:manifest.sourceRevision,rowCount:rowCountRead,
+      workspaceRevision,manifestUpdatedAt:finalManifest.updatedAt||null,
       counts:pending?manifest.pendingCounts:manifest.counts,pending};
+  }
+
+  async function recoverPendingWorkspaceCompatibility(ownerId,options={}){
+    const owner=entityOwnerKey(ownerId),signal=options.signal||null;
+    const throwIfAborted=()=>{
+      if(!signal||!signal.aborted)return;
+      const error=signal.reason instanceof Error?signal.reason:new Error('The active account changed during local workspace recovery.');
+      if(!error.code)error.code='NEXUS_SYNC_CANCELLED';
+      throw error;
+    };
+    const readRecoveryState=()=>transaction(['migrationMeta'],'readonly',(tx,set)=>{
+      const store=tx.objectStore('migrationMeta'),values={marker:null,manifest:null,cursor:null};
+      let remaining=3;
+      const finish=()=>{remaining--;if(remaining===0)set(values);};
+      for(const [name,key] of [
+        ['marker',entityCompatibilityHydrationKey(owner)],
+        ['manifest',entityManifestKey(owner)],
+        ['cursor',entityDeltaCursorKey(owner)]
+      ]){
+        const request=store.get(key);
+        request.onsuccess=()=>{values[name]=request.result||null;finish();};
+        request.onerror=()=>{values[name]=null;finish();};
+      }
+    });
+    throwIfAborted();
+    if(entityRemovalOwners.has(owner)||!enabled||!database)return {ok:false,pending:false,reason:'workspace-storage-unavailable'};
+    const before=await readRecoveryState();
+    throwIfAborted();
+    if(!before.marker)return {ok:true,pending:false,ownerId:owner};
+    const marker=before.marker,cursor=before.cursor,manifest=before.manifest;
+    const validMarker=marker.ownerId===owner&&typeof marker.generation==='string'&&!!marker.generation&&
+      Number.isSafeInteger(Number(marker.workspaceRevision))&&Number.isSafeInteger(Number(marker.remoteRevision))&&
+      Number(marker.remoteRevision)>=0&&cursor&&cursor.key===entityDeltaCursorKey(owner)&&
+      cursor.ownerId===owner&&cursor.generation===marker.generation&&
+      Number(cursor.publishRevision)===Number(marker.remoteRevision)&&
+      manifest&&manifest.ownerId===owner&&manifest.status==='ready'&&
+      manifest.activeGeneration===marker.generation&&
+      Number(manifest.sourceWorkspaceRevision)===Number(marker.workspaceRevision);
+    if(!validMarker)return {ok:false,pending:true,ownerId:owner,reason:'compatibility-hydration-marker-unverified'};
+    const workspace=await readWorkspaceEntities(owner,{signal,authenticatedOwnerRecovery:true});
+    throwIfAborted();
+    if(!workspace||workspace.ownerId!==owner||workspace.generation!==marker.generation||
+       Number(workspace.workspaceRevision)!==Number(marker.workspaceRevision)||
+       (workspace.manifestUpdatedAt||null)!==(manifest.updatedAt||null)){
+      return {ok:false,pending:true,ownerId:owner,reason:'compatibility-entity-generation-unavailable'};
+    }
+    const after=await readRecoveryState();
+    throwIfAborted();
+    const current=after.marker,currentCursor=after.cursor,currentManifest=after.manifest;
+    if(!current||current.ownerId!==owner||current.generation!==marker.generation||
+       Number(current.workspaceRevision)!==Number(marker.workspaceRevision)||
+       Number(current.remoteRevision)!==Number(marker.remoteRevision)||
+       current.operationId!==marker.operationId||
+       !currentCursor||currentCursor.generation!==workspace.generation||
+       Number(currentCursor.publishRevision)!==Number(marker.remoteRevision)||
+       !currentManifest||currentManifest.activeGeneration!==workspace.generation||
+       (currentManifest.updatedAt||null)!==(workspace.manifestUpdatedAt||null)){
+      return {ok:false,pending:true,ownerId:owner,reason:'compatibility-hydration-state-changed-during-read'};
+    }
+    return {ok:true,pending:true,ownerId:owner,generation:workspace.generation,
+      remoteRevision:Number(currentCursor.publishRevision),state:workspace.state,
+      featureState:workspace.featureState,
+      proof:{ownerId:owner,generation:workspace.generation,
+        remoteRevision:Number(currentCursor.publishRevision)}};
+  }
+
+  async function clearWorkspaceEntityHydrationPending(proof){
+    if(!proof||typeof proof.ownerId!=='string'||!proof.ownerId||
+       typeof proof.generation!=='string'||!proof.generation||
+       !Number.isSafeInteger(Number(proof.remoteRevision)))return false;
+    const owner=entityOwnerKey(proof.ownerId);
+    const cleared=await transaction(['migrationMeta'],'readwrite',(tx,set)=>{
+      const store=tx.objectStore('migrationMeta'),key=entityCompatibilityHydrationKey(owner);
+      const request=store.get(key);
+      request.onsuccess=()=>{
+        const marker=request.result||null;
+        if(marker&&marker.ownerId===owner&&marker.generation===proof.generation&&
+           Number(marker.remoteRevision)===Number(proof.remoteRevision))store.delete(key);
+        set(!marker||(marker.ownerId===owner&&marker.generation===proof.generation&&
+          Number(marker.remoteRevision)===Number(proof.remoteRevision)));
+      };
+    });
+    await refreshWorkspaceHydrationPending(committedOwnerId);
+    return cleared;
   }
 
   // Read both small metadata roots without scanning the record collection. The
@@ -2739,10 +2859,17 @@
     });
   }
 
-  async function applyWorkspaceEntityDeltaGroup(ownerId,group,expectedServerRevision,remoteHeadRevision){
-    const owner=entityOwnerKey(ownerId),expected=Number(expectedServerRevision),
+  async function applyWorkspaceEntityDeltaGroup(ownerId,group,expectedServerRevision,remoteHeadRevision,options={}){
+    const owner=entityOwnerKey(ownerId),signal=options.signal||null,expected=Number(expectedServerRevision),
       remoteHead=Number(remoteHeadRevision),revisionValue=Number(group&&group.revision),
       operationId=String(group&&group.operation_id||'');
+    const throwIfAborted=()=>{
+      if(!signal||!signal.aborted)return;
+      const error=signal.reason instanceof Error?signal.reason:new Error('The active account changed during remote entity application.');
+      if(!error.code)error.code='NEXUS_SYNC_CANCELLED';
+      throw error;
+    };
+    throwIfAborted();
     if(entityRecoveryLockedOwners.has(owner))return {ok:false,snapshotRequired:true,reason:'recovery_commit_pending'};
     if(!Number.isSafeInteger(expected)||expected<0||
        !Number.isSafeInteger(remoteHead)||remoteHead<1||
@@ -2931,6 +3058,9 @@
             requiresPull:Math.max(Number(cursor.remoteHeadRevision),remoteHead)>revisionValue,
             lastAppliedOperationId:operationId,updatedAt:timestamp()
           };
+          meta.put({key:entityCompatibilityHydrationKey(owner),ownerId:owner,
+            generation:manifest.activeGeneration,workspaceRevision,remoteRevision:revisionValue,
+            operationId,updatedAt:timestamp()});
           meta.put({...manifest,status:'ready',rowCount:Math.max(2,rowCount+rowDelta),
             counts,positionBounds,lastRemoteDeltaAt:timestamp(),updatedAt:timestamp()});
           meta.put(nextCursor);
@@ -3028,7 +3158,10 @@
         return {...committed,ok:false,snapshotRequired:true,applied:committed.applied>0,
           reason:'active_entity_owner_changed_after_commit'};
       }
-      const hydrated=await hydrateWorkspaceCacheFromEntities();
+      try{await refreshWorkspaceHydrationPending(committedOwnerId);}
+      catch(_){if(root)root.NexusWorkspaceHydrationPending=true;}
+      throwIfAborted();
+      const hydrated=await hydrateWorkspaceCacheFromEntities({signal});
       if(!hydrated){
         return {...committed,ok:false,snapshotRequired:true,applied:committed.applied>0,
           reason:'compatibility_snapshot_refresh_failed'};
@@ -4176,7 +4309,7 @@
     }
   }
 
-  async function persistBatch(batch, workspaceOperations = null) {
+  async function persistBatch(batch, workspaceOperations = null, workspaceHydrationRecovery = null) {
     const preparedWorkspaceOperations=[];
     if(Array.isArray(workspaceOperations)){
       const seenOwners=new Set();
@@ -4389,10 +4522,59 @@
               const nextWorkspaceRevision = hasEntityMutationMarker
                 ? previousWorkspaceRevision + 1
                 : previousWorkspaceRevision;
-              workspaces.put(makeWorkspaceRow(
-                owner, tracker, featureState, nextRevision, nextWorkspaceRevision
-              ));
-              persistWorkspaceOperations(()=>set(nextRevision));
+              const writeWorkspaceRow=()=>{
+                workspaces.put(makeWorkspaceRow(
+                  owner, tracker, featureState, nextRevision, nextWorkspaceRevision
+                ));
+                persistWorkspaceOperations(()=>set(nextRevision));
+              };
+              const proof=workspaceHydrationRecovery;
+              if(!proof||proof.ownerId!==owner||
+                 proof.trackerSnapshotJson!==tracker||proof.featureSnapshotJson!==featureState){
+                writeWorkspaceRow();
+                return;
+              }
+              const markerKey=entityCompatibilityHydrationKey(owner);
+              const markerRequest=migrationMeta.get(markerKey);
+              markerRequest.onsuccess=()=>{
+                const marker=markerRequest.result||null;
+                const clearAnyMarker=proof.clearAnyPendingMarker===true&&proof.ownerId===owner;
+                if(clearAnyMarker){
+                  if(marker)migrationMeta.delete(markerKey);
+                  writeWorkspaceRow();
+                  return;
+                }
+                const exactMarker=!!(marker&&marker.ownerId===owner&&
+                  marker.generation===proof.generation&&
+                  Number(marker.remoteRevision)===Number(proof.remoteRevision));
+                if(marker&&!exactMarker){try{tx.abort();}catch(_){}return;}
+                const manifestRequest=migrationMeta.get(entityManifestKey(owner));
+                const cursorRequest=migrationMeta.get(entityDeltaCursorKey(owner));
+                let remaining=2,validManifest=false,validCursor=false;
+                const finishProofCheck=()=>{
+                  remaining--;
+                  if(remaining!==0)return;
+                  if(!validManifest||!validCursor){try{tx.abort();}catch(_){}return;}
+                  if(marker)migrationMeta.delete(markerKey);
+                  writeWorkspaceRow();
+                };
+                manifestRequest.onsuccess=()=>{
+                  const manifest=manifestRequest.result||null;
+                  validManifest=!!(manifest&&manifest.ownerId===owner&&manifest.status==='ready'&&
+                    manifest.activeGeneration===proof.generation);
+                  finishProofCheck();
+                };
+                cursorRequest.onsuccess=()=>{
+                  const cursor=cursorRequest.result||null;
+                  validCursor=!!(cursor&&cursor.ownerId===owner&&
+                    cursor.generation===proof.generation&&
+                    Number(cursor.publishRevision)===Number(proof.remoteRevision));
+                  finishProofCheck();
+                };
+                manifestRequest.onerror=()=>{try{tx.abort();}catch(_){}};
+                cursorRequest.onerror=()=>{try{tx.abort();}catch(_){}};
+              };
+              markerRequest.onerror=()=>{try{tx.abort();}catch(_){}};
             };
           };
           ownerRequest.onsuccess = () => { values.owner = ownerRequest.result || null; done(); };
@@ -4412,13 +4594,21 @@
     while (enabled && pending.size) {
       const batch = Array.from(pending.values());
       const operationItem=batch.find(item=>Array.isArray(item.workspaceOperations));
-      const nextRevision = await persistBatch(batch,operationItem?operationItem.workspaceOperations:null);
+      const hydrationItem=batch.find(item=>item&&item.workspaceHydrationRecovery);
+      const nextRevision = await persistBatch(batch,operationItem?operationItem.workspaceOperations:null,
+        hydrationItem?hydrationItem.workspaceHydrationRecovery:null);
       revision = nextRevision;
       for (const item of batch) {
         if (item.key === OWNER_KEY) committedOwnerId = item.value;
       }
       for (const item of batch) {
         if (pending.get(item.key) === item) pending.delete(item.key);
+      }
+      const hydrationRefreshNeeded=batch.some(item=>item.key===OWNER_KEY)||
+        batch.some(item=>item&&item.workspaceHydrationRecovery);
+      if(hydrationRefreshNeeded){
+        try{await refreshWorkspaceHydrationPending(committedOwnerId);}
+        catch(error){if(root)root.NexusWorkspaceHydrationPending=true;}
       }
       mirrorBatch(batch);
       lastError = null;
@@ -4495,6 +4685,9 @@
       const item = { ...entry, sequence: ++writeSequence };
       if(entry.key===OFFLINE_QUEUE_KEY&&Array.isArray(transactionOptions.workspaceOperations))
         item.workspaceOperations=transactionOptions.workspaceOperations;
+      if(staged.length===0&&transactionOptions.workspaceHydrationRecovery&&
+         isRecord(transactionOptions.workspaceHydrationRecovery))
+        item.workspaceHydrationRecovery=transactionOptions.workspaceHydrationRecovery;
       staged.push(item);
       pending.set(entry.key, item);
     }
@@ -4574,10 +4767,16 @@
   // Entity data is the primary local workspace read path after Phase 3.3.
   // Compatibility snapshots are retained and atomically refreshed for backup,
   // offline-queue recovery, and the still snapshot-based cloud protocol.
-  async function hydrateWorkspaceCacheFromEntities(){
+  async function hydrateWorkspaceCacheFromEntities(options={}){
     entityHydrationMode='compatibility-snapshot';
     entityHydrationError=null;
-    const owner=committedOwnerId;
+    const owner=committedOwnerId,signal=options.signal||null;
+    const throwIfAborted=()=>{
+      if(!signal||!signal.aborted)return;
+      const error=signal.reason instanceof Error?signal.reason:new Error('The active account changed during compatibility-snapshot hydration.');
+      if(!error.code)error.code='NEXUS_SYNC_CANCELLED';
+      throw error;
+    };
     if(!owner){entityHydrationMode='unassigned-workspace';return false;}
     const keyRangeFactory=root&&root.IDBKeyRange;
     if(!keyRangeFactory||typeof keyRangeFactory.bound!=='function'){
@@ -4585,7 +4784,19 @@
       return false;
     }
     try{
-      let workspace=await readWorkspaceEntities(owner);
+      throwIfAborted();
+      const pendingRecovery=await recoverPendingWorkspaceCompatibility(owner,{signal});
+      throwIfAborted();
+      if(pendingRecovery&&pendingRecovery.pending&&pendingRecovery.ok!==true){
+        throw new Error('The pending owner-bound entity generation could not be verified before snapshot recovery.');
+      }
+      let workspace=null,hydrationProof=null;
+      if(pendingRecovery&&pendingRecovery.pending===true){
+        workspace=pendingRecovery;
+        hydrationProof=pendingRecovery.proof;
+      }else{
+        workspace=await readWorkspaceEntities(owner,{signal});
+      }
       if(!workspace){
         const compatibility=await readWorkspace(owner);
         if(!compatibility||!compatibility.state||!compatibility.featureState){
@@ -4597,22 +4808,35 @@
           throw new Error('The compatibility workspace revision is unavailable for safe entity migration.');
         }
         await migrateWorkspaceEntities(owner,compatibility.state,compatibility.featureState,{
-          expectedRevision:revision,sourceWorkspaceRevision:workspaceRevision
+          expectedRevision:revision,sourceWorkspaceRevision:workspaceRevision,signal
         });
-        workspace=await readWorkspaceEntities(owner);
+        throwIfAborted();
+        workspace=await readWorkspaceEntities(owner,{signal});
       }
       if(!workspace||workspace.ownerId!==owner||!workspace.state||!workspace.featureState){
         throw new Error('The active owner-bound entity generation could not be verified after hydration.');
       }
+      throwIfAborted();
+      if(committedOwnerId!==owner)throw new Error('The active account changed before the compatibility snapshot could be committed.');
       const trackerJson=JSON.stringify(workspace.state);
       const featureJson=JSON.stringify(workspace.featureState);
       const snapshotEntries=[];
       if(cache.get(TRACKER_KEY)!==trackerJson)snapshotEntries.push({key:TRACKER_KEY,value:trackerJson});
       if(cache.get(FEATURE_KEY)!==featureJson)snapshotEntries.push({key:FEATURE_KEY,value:featureJson});
-      if(snapshotEntries.length)await commitLocalStorageEntries(snapshotEntries);
+      if(snapshotEntries.length){
+        await commitLocalStorageEntries(snapshotEntries,hydrationProof
+          ?{workspaceHydrationRecovery:{...hydrationProof,trackerSnapshotJson:trackerJson,featureSnapshotJson:featureJson}}
+          :{});
+      }else if(hydrationProof){
+        const cleared=await clearWorkspaceEntityHydrationPending(hydrationProof);
+        if(!cleared)throw new Error('The compatibility hydration marker changed before it could be cleared.');
+      }
+      throwIfAborted();
+      if(committedOwnerId!==owner)throw new Error('The active account changed during compatibility snapshot commit.');
       entityHydrationMode='entity-store';
       return true;
     }catch(error){
+      if(signal&&signal.aborted)throw error;
       entityHydrationError=safeError(error,'The entity workspace could not be hydrated safely.');
       entityHydrationMode='compatibility-snapshot-fallback';
       console.warn('Nexus entity hydration did not complete; the verified compatibility workspace remains available.',error);
@@ -4678,6 +4902,8 @@
         entityRecoveryLockedOwners.add(committedOwnerId);
       }else if(committedOwnerId){entityRecoveryLockedOwners.delete(committedOwnerId);}
       await seedWorkspaceProjection(snapshot.rows, snapshot.revision);
+      try{await refreshWorkspaceHydrationPending(committedOwnerId);}
+      catch(_){if(root)root.NexusWorkspaceHydrationPending=!!committedOwnerId;}
       if(options&&options.hydrateEntities===true)await hydrateWorkspaceCacheFromEntities();
       // Reflect a verified entity-first cache in the native compatibility mirror,
       // including a workspace key absent from an older snapshot.
@@ -4734,6 +4960,8 @@
     getWorkspaceEntityRevisionKey,
     migrateWorkspaceEntities,
     readWorkspaceEntities,
+    recoverPendingWorkspaceCompatibility,
+    clearWorkspaceEntityHydrationPending,
     isWorkspaceSnapshotCurrent,
     getWorkspaceEntityProjectionReadiness,
     beginWorkspaceEntityRecovery,
@@ -4768,6 +4996,7 @@
       entitySyncLastSuccessAt,
       entityHydrationMode,
       entityHydrationError,
+      workspaceHydrationPending:!!(root&&root.NexusWorkspaceHydrationPending),
       entityRecoveryLocked:!!(committedOwnerId&&entityRecoveryLockedOwners.has(committedOwnerId))
     })
   };
