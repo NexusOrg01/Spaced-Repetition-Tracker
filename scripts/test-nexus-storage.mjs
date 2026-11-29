@@ -742,8 +742,8 @@ assert.equal(await loaded.api.acknowledgeWorkspaceEntityOutbox('entity-owner-a',
     query.store==='workspaces'&&query.lower&&query.lower.startsWith('workspace-entity:entity-owner-a:'));
   assert.ok(pruneQueries.length>=2,
     'inactive entity-generation cleanup must continue through multiple bounded pages');
-  assert.ok(pruneQueries.every(query=>query.count===400),
-    'every inactive-generation cleanup page must cap materialized IndexedDB rows at 400');
+  assert.ok(pruneQueries.every(query=>query.count===4000),
+    'every inactive-generation cleanup page must cap materialized IndexedDB rows at 4,000');
   const resumedActivePrefix='workspace-entity:entity-owner-a:'+encodeURIComponent(resumedMigration.generation)+':';
   assert.ok(pruneQueries.every(query=>query.upper<=resumedActivePrefix||
     query.lower>=resumedActivePrefix+'\uffff'),
