@@ -586,6 +586,7 @@
   const ENTITY_MIGRATION_BATCH_SIZE=8000;
   let entityGenerationSequence=0;
   let entitySyncSerial=Promise.resolve();
+  const entityPruneJobs=new Map(),entityPruneResults=new Map();
   // Prevent new entity writes from recreating rows while an account is being deleted.
   const entityRemovalOwners=new Set();
   const entityRecoveryLockedOwners=new Set();
@@ -943,6 +944,42 @@
     }
     return {removed,scanned};
   }
+  function entityPruneJobKey(ownerId,generation){
+    return entityOwnerKey(ownerId)+'\\u0000'+String(generation||'');
+  }
+  function scheduleInactiveWorkspaceEntityPrune(ownerId,activeGeneration){
+    const owner=entityOwnerKey(ownerId),key=entityPruneJobKey(owner,activeGeneration);
+    const existing=entityPruneJobs.get(key);
+    if(existing)return existing;
+    const job=new Promise(resolve=>{
+      if(root&&typeof root.setTimeout==='function')root.setTimeout(resolve,0);
+      else Promise.resolve().then(resolve);
+    }).then(async()=>{
+      const metrics={transactionWaitDurationMs:0,transactionCount:0,keyRangeWaitDurationMs:0,rowGenerationDurationMs:0};
+      const startedAt=Date.now();
+      const result=await pruneInactiveWorkspaceEntityGenerations(owner,activeGeneration,metrics);
+      return {...result,durationMs:Math.max(0,Date.now()-startedAt),
+        transactionWaitDurationMs:metrics.transactionWaitDurationMs,
+        transactionCount:metrics.transactionCount,
+        keyRangeWaitDurationMs:metrics.keyRangeWaitDurationMs};
+    }).catch(()=>({removed:0,scanned:0,durationMs:0,failed:true,reason:'cleanup-failed'}))
+      .then(result=>{
+        entityPruneResults.set(key,result);
+        while(entityPruneResults.size>16)entityPruneResults.delete(entityPruneResults.keys().next().value);
+        return result;
+      }).finally(()=>{
+        if(entityPruneJobs.get(key)===job)entityPruneJobs.delete(key);
+      });
+    entityPruneJobs.set(key,job);
+    return job;
+  }
+  async function waitForWorkspaceEntityPrune(ownerId,activeGeneration){
+    const key=entityPruneJobKey(ownerId,activeGeneration);
+    const job=entityPruneJobs.get(key);
+    if(job)return job;
+    return entityPruneResults.get(key)||{removed:0,scanned:0,skipped:true,reason:'not-scheduled'};
+  }
+
   async function migrateWorkspaceEntities(ownerId,stateSnapshot,featureSnapshot,options={}){
     const owner=entityOwnerKey(ownerId),signal=options.signal||null;
     const projectionMetrics={
@@ -1219,16 +1256,10 @@
           serializationDurationMs:null,
           serializationMode:'indexeddb-structured-clone-in-write-transaction'};
       }
-      const pruneStartedAt=Date.now();
-      try{
-        const pruneResult=await pruneInactiveWorkspaceEntityGenerations(owner,generation,projectionMetrics);
-        prunedRows=pruneResult.removed;
-        pruneRowsScanned=pruneResult.scanned;
-      }catch(error){
-        console.warn('Inactive Nexus entity generations could not be fully pruned; the active generation remains safe.',error);
-      }finally{
-        pruneDurationMs=Math.max(0,Date.now()-pruneStartedAt);
-      }
+      // Publishing the new generation makes it immediately authoritative.
+      // Removing the previous immutable generation is housekeeping, not a
+      // prerequisite for Delta delivery; schedule it cooperatively in the background.
+      scheduleInactiveWorkspaceEntityPrune(owner,generation);
       // Outbox rows are not superseded by a local projection rebuild. The
       // preflight above blocks non-recovery replacement while any owner-scoped
       // operation remains; only verified acknowledgement/recovery may retire them.
@@ -1236,7 +1267,7 @@
       outboxPruneDurationMs=0;
       return {ownerId:owner,generation,rowCount,counts,sourceRevision:revision,
         sourceWorkspaceRevision,prunedRows,prunedOutboxRows,batchCount,writeDurationMs,
-        pruneRowsScanned,pruneDurationMs,outboxPruneDurationMs,
+        pruneRowsScanned,pruneDurationMs,pruneScheduled:true,outboxPruneDurationMs,
         transactionWaitDurationMs:projectionMetrics.transactionWaitDurationMs,
         transactionCount:projectionMetrics.transactionCount,
         keyRangeWaitDurationMs:projectionMetrics.keyRangeWaitDurationMs,
@@ -5176,6 +5207,7 @@
     writeWorkspaceEntityChanges,
     syncWorkspaceEntities,
     waitForWorkspaceEntitySync,
+    waitForWorkspaceEntityPrune,
     readWorkspaceEntityOutbox,
     readWorkspacePendingOperations,
     acknowledgeWorkspacePendingOperations,
