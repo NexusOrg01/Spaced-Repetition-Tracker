@@ -105,6 +105,66 @@ assert.ok(studyHub.includes("window.NexusTrackerEntityDeleteChange('topics',t.id
   studyHub.includes("entityChangeCount<=1000?save({entityChanges:[...chosen.map(t=>window.NexusTrackerEntityDeleteChange('topics',t.id)),...deletedHistory.map(h=>window.NexusTrackerEntityDeleteChange('history',h.id))]}):save({replaceEntities:true})"),
   'bulk deletion must publish topic/history deltas for bounded batches and use replacement for oversized batches');
 
+const coreSaveStart=appCore.indexOf('function save(options={}){');
+const coreSaveEnd=appCore.indexOf('window.NexusRebuildEntityProjection=',coreSaveStart);
+const coreSaveBody=coreSaveStart>=0&&coreSaveEnd>coreSaveStart?appCore.slice(coreSaveStart,coreSaveEnd):'';
+assert.ok(coreSaveBody.includes('window.NexusOfflineSyncQueue.commitWorkspace')&&
+  coreSaveBody.includes('window.NexusTrackDurableSave(storage.flush())')&&
+  coreSaveBody.includes('durablePromise:durableFlush'),
+  'topic edits, review/history pairs, tracker CRUD, and Undo must share the atomic workspace queue and await its durable IndexedDB boundary before reporting Saved');
+
+const hubSaveStart=studyHub.indexOf('function saveFs(entityChanges=[]){');
+const hubSaveEnd=studyHub.indexOf('window.NexusFeatureStorageKey=',hubSaveStart);
+const hubSaveBody=hubSaveStart>=0&&hubSaveEnd>hubSaveStart?studyHub.slice(hubSaveStart,hubSaveEnd):'';
+assert.ok(hubSaveBody.includes('window.NexusOfflineSyncQueue.commitWorkspace')&&
+  hubSaveBody.includes('window.NexusTrackDurableSave(storage.flush())')&&
+  hubSaveBody.includes('durablePromise:durableFlush'),
+  'all ordinary Study Hub changes must use the same durable workspace transaction rather than a second local-only write');
+
+const csvImportStart=studyHub.indexOf('async function importTopicCsv(file){');
+const csvImportEnd=studyHub.indexOf('function backupPayload()',csvImportStart);
+const csvImportBody=csvImportStart>=0&&csvImportEnd>csvImportStart?studyHub.slice(csvImportStart,csvImportEnd):'';
+assert.ok(csvImportBody.includes('commitWorkspace')&&csvImportBody.includes('replaceEntities:true')&&
+  csvImportBody.includes('await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());')&&
+  csvImportBody.includes('state=nextState;'),
+  'CSV import must commit its owner snapshot, revision, legacy queue and replacement envelope before swapping the in-memory workspace or reporting completion');
+
+const restoreStart=studyHub.indexOf('async function restoreOrMerge(file){');
+const restoreEnd=studyHub.indexOf('function fullBackup()',restoreStart);
+const restoreBody=restoreStart>=0&&restoreEnd>restoreStart?studyHub.slice(restoreStart,restoreEnd):'';
+assert.ok(restoreBody.includes('commitWorkspace')&&restoreBody.includes("archivePending:mode==='REPLACE'")&&
+  restoreBody.includes('await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());')&&
+  restoreBody.includes('committed=true;')&&restoreBody.includes('state=nextState;fsState=nextFeatures;'),
+  'JSON MERGE/REPLACE restore must use the shared queue, preserve archived pending state when replacing, and wait for durable commit before applying the restored state');
+
+const resetStart=studyHub.indexOf('resetAll=async function(){');
+const resetEnd=studyHub.indexOf('// Gentle reminder check',resetStart);
+const resetBody=resetStart>=0&&resetEnd>resetStart?studyHub.slice(resetStart,resetEnd):'';
+assert.ok(resetBody.includes('queue.commitWorkspace')&&resetBody.includes('archivePending:true')&&
+  resetBody.includes("reason:'manual-reset'")&&
+  resetBody.includes('await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());')&&
+  resetBody.includes('state=resetState;fsState=resetFeatures;'),
+  'full workspace reset must archive pending work and durably commit the owner-scoped empty replacement before changing the active state');
+
+const appImportStart=appCore.indexOf('async function importBackup(file){');
+const appImportEnd=appCore.indexOf('function clearHistory()',appImportStart);
+const appImportBody=appImportStart>=0&&appImportEnd>appImportStart?appCore.slice(appImportStart,appImportEnd):'';
+assert.ok(appImportBody.includes('save({replaceEntities:true})')&&appImportBody.includes("notify('Backup restored.',true)"),
+  'the core JSON backup import must use the same replacement commit and durable-save notification gate');
+
+const undoStartForSave=appCore.indexOf('function undo(){');
+const undoEndForSave=appCore.indexOf('function subjectFor',undoStartForSave);
+const undoSaveBody=undoStartForSave>=0&&undoEndForSave>undoStartForSave?appCore.slice(undoStartForSave,undoEndForSave):'';
+assert.ok(undoSaveBody.includes('const persisted=save({replaceEntities:true});'),
+  'Undo must rebuild the owner projection through the same durable workspace commit path');
+
+const bulkStart=studyHub.indexOf('function bulkAction(action){');
+const bulkEnd=studyHub.indexOf('function savePaper(e){',bulkStart);
+const bulkBody=bulkStart>=0&&bulkEnd>bulkStart?studyHub.slice(bulkStart,bulkEnd):'';
+assert.ok(bulkBody.includes('save({entityChanges:')&&bulkBody.includes('save({replaceEntities:true})')&&
+  bulkBody.includes('saveTopicEntityChanges(chosen)')&&bulkBody.includes('saveFs();'),
+  'supported bulk delete, update and Study Hub scheduling actions must route their tracker and feature changes through the durable save helpers');
+
 
 const integrationAt = bundle.indexOf('nexus-fsrs.js — glue between Nexus topics');
 const coreEnd = integrationAt > 0 ? bundle.lastIndexOf('/*!', integrationAt) : -1;

@@ -3234,7 +3234,7 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
 }
 
 {
-  const ownerA='account-A',ownerB='account-B',ownerC='account-cap';
+  const ownerA='account-A',ownerB='account-B',ownerC='account-cap',ownerD='account-save-paths';
   const makeState=(topicId,name)=>({
     schema:3,streams:[{id:'stream-'+topicId,name:'Commerce'}],
     subjects:[{id:'subject-'+topicId,streamId:'stream-'+topicId,name:'Accounting'}],
@@ -3261,7 +3261,7 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const initialProjection=await loaded.api.readWorkspaceEntities(ownerA);
   assert.ok(initialProjection&&initialProjection.generation,'the initial owner projection must have a verified generation');
   let saveSequence=0;
-  const stageWorkspaceCommit=(api,queueApi,storage,owner,state,features,changes,replace=false)=>{
+  const stageWorkspaceCommit=(api,queueApi,storage,owner,state,features,changes,replace=false,extraOptions={})=>{
     const roots=rootsFor(state,features),cards=Object.fromEntries((state.topics||[])
       .filter(topic=>topic&&topic.fsrs).map(topic=>[String(topic.id),topic.fsrs])),entries=[
       {key:'recall.study.tracker.v1',value:JSON.stringify(state)},
@@ -3273,15 +3273,15 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     if(revisionKey)entries.push({key:revisionKey,value:'dla10b-'+(++saveSequence)});
     const result=queueApi.commitWorkspace(storage,entries,{state,featureState:features},{
       returnOperationPayload:false,entityChanges:changes,trackerRoot:roots.trackerRoot,
-      featureRoot:roots.featureRoot,replaceEntities:replace
+      featureRoot:roots.featureRoot,replaceEntities:replace,...extraOptions
     });
     assert.equal(result.queued,true,'signed-in workspace edits must enter the owner-scoped durable queue');
     assert.ok(result.durablePromise&&typeof result.durablePromise.then==='function',
       'commitWorkspace must expose the exact durable transaction promise');
     return {result,roots,state,features,changes,replace};
   };
-  const commitAndSync=async(api,queueApi,storage,owner,state,features,changes,replace=false)=>{
-    const staged=stageWorkspaceCommit(api,queueApi,storage,owner,state,features,changes,replace);
+  const commitAndSync=async(api,queueApi,storage,owner,state,features,changes,replace=false,extraOptions={})=>{
+    const staged=stageWorkspaceCommit(api,queueApi,storage,owner,state,features,changes,replace,extraOptions);
     await staged.result.durablePromise;
     const sync=await api.syncWorkspaceEntities(owner,changes,{
       trackerRoot:staged.roots.trackerRoot,featureRoot:staged.roots.featureRoot,
@@ -3615,5 +3615,110 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     'an unattempted dependency must not be discarded');
   assert.ok(afterOverflowRows.some(item=>item.operationId===c2.result.operation.operationId),
     'an attempted operation must not be discarded');
-  console.log('DLA-10B integrated durable saves, generation/cursor fencing, rollback, reload, A-B-A, deletion, dependency closure, and queue-bound regressions passed.');
+
+  // DLA-10B save-path matrix: the UI's topic edits, Study Hub writes, imports,
+  // Undo/reset replacements and supported bulk deltas must all resolve to the same
+  // owner-scoped snapshot + legacy queue + versioned envelope transaction.
+  const pathState=makeState('topic-D','Save-path baseline'),pathFeatures=makeFeatures();
+  await switchOwner(reloaded.api,reloadedStorage,ownerD,pathState,pathFeatures);
+  const assertSavePath=async(label,staged,state,features,expectedChanges,replace)=>{
+    const pending=reloadedQueue.getPending(reloadedStorage,ownerD);
+    const outbox=await reloaded.api.readWorkspacePendingOperations(ownerD);
+    const workspace=await reloaded.api.getWorkspace(ownerD);
+    const projection=await reloaded.api.readWorkspaceEntities(ownerD);
+    assert.equal(outbox.ok,true,label+' must expose its durable owner-scoped operation outbox');
+    assert.equal(outbox.operations.length,1,label+' must leave one unresolved latest operation');
+    const operation=outbox.operations[0];
+    assert.equal(operation.operationId,staged.result.operation.operationId,label+' operation ID must be stable across the commit result and outbox');
+    assert.equal(pending?.operationId,operation.operationId,label+' legacy snapshot queue must identify the same operation');
+    assert.equal(pending?.ownerUserId,ownerD,label+' legacy snapshot queue must remain owner-scoped');
+    assert.equal(operation.ownerId,ownerD,label+' versioned envelope must remain owner-scoped');
+    assert.equal(Boolean(operation.replaceEntities),replace,label+' must preserve the expected delta/replacement mode');
+    assert.equal(operation.recordVersion,1,label+' must retain the versioned envelope record schema');
+    assert.equal(operation.protocolVersion,1,label+' must retain the versioned operation protocol');
+    assert.match(operation.requestHash||'',/^[a-f0-9]{64}$/,label+' must retain a stable request hash');
+    assert.equal(operation.workspaceRevision,workspace.workspaceRevision,label+' envelope must bind to the committed workspace revision');
+    assert.equal(operation.generation,projection.generation,label+' envelope must bind to the active projection generation');
+    assert.deepEqual(operation.payload.state,state,label+' envelope must carry the committed tracker snapshot');
+    assert.deepEqual(operation.payload.featureState,features,label+' envelope must carry the committed Study Hub snapshot');
+    assert.deepEqual(pending.payload.state,state,label+' legacy queue must retain the same tracker snapshot');
+    assert.deepEqual(pending.payload.featureState,features,label+' legacy queue must retain the same Study Hub snapshot');
+    if(expectedChanges)assert.deepEqual(operation.changes.map(change=>change.collection+':'+change.id+':'+change.operation),expectedChanges,
+      label+' must publish the exact bounded entity-change set in its one operation envelope');
+    return operation;
+  };
+
+  const topicEditState=clone(pathState);
+  topicEditState.topics[0].notes='DLA-10B durable topic edit';
+  const topicEdit=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,topicEditState,pathFeatures,[
+    {collection:'topics',id:'topic-D',operation:'put',position:0,value:topicEditState.topics[0]}
+  ],false);
+  await assertSavePath('topic edit',topicEdit,topicEditState,pathFeatures,['topics:topic-D:put'],false);
+
+  const hubFeatures=clone(pathFeatures);
+  const hubPaper={id:'paper-D1',name:'Study Hub durable paper',subjectId:'subject-topic-D',kind:'practice',
+    date:'2026-11-29',score:80,maxScore:100,duration:45,errorCount:2,weakAreas:'valuation',notes:'Atomic Study Hub save'};
+  hubFeatures.papers.push(hubPaper);
+  const hubSave=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,topicEditState,hubFeatures,[
+    {collection:'papers',id:'paper-D1',operation:'put',position:0,value:hubPaper}
+  ],false);
+  await assertSavePath('Study Hub paper',hubSave,topicEditState,hubFeatures,['papers:paper-D1:put'],false);
+
+  const csvImportedState=clone(topicEditState);
+  csvImportedState.topics.push({id:'topic-D-csv',subjectId:'subject-topic-D',name:'CSV imported topic',notes:'Imported row',
+    custom:true,createdAt:'2026-11-29',lastReviewed:'',lastRating:null,dueDate:'',intervalDays:0,reviewCount:0,
+    streak:0,lapses:0,archived:false});
+  const csvImport=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,csvImportedState,hubFeatures,null,true);
+  await assertSavePath('CSV import replacement',csvImport,csvImportedState,hubFeatures,null,true);
+
+  const jsonRestoredState=clone(csvImportedState);
+  jsonRestoredState.topics[0].name='JSON restored topic';
+  const jsonRestoredFeatures=clone(hubFeatures);
+  jsonRestoredFeatures.journal.push({id:'journal-D-restore',title:'Restored journal',date:'2026-11-29',content:'Backup restore'});
+  const jsonRestore=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,jsonRestoredState,jsonRestoredFeatures,null,true,
+    {archivePending:true,reason:'manual-restore-replace'});
+  await assertSavePath('JSON backup restore',jsonRestore,jsonRestoredState,jsonRestoredFeatures,null,true);
+
+  const undoState=clone(csvImportedState);
+  const undoSave=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,undoState,hubFeatures,null,true);
+  await assertSavePath('Undo replacement',undoSave,undoState,hubFeatures,null,true);
+
+  const resetState=makeState('topic-D-reset','Reset placeholder');
+  resetState.topics=[];resetState.history=[];resetState.exams=[];
+  const resetFeatures=makeFeatures();
+  const resetSave=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,resetState,resetFeatures,null,true,
+    {archivePending:true,reason:'manual-reset'});
+  const resetOperation=await assertSavePath('workspace reset',resetSave,resetState,resetFeatures,null,true);
+  assert.equal(resetOperation.payload.state.topics.length,0,'reset must commit the empty topic workspace');
+  assert.equal(resetOperation.payload.state.history.length,0,'reset must commit empty review history');
+
+  const bulkState=makeState('topic-D-bulk','Bulk topic A');
+  bulkState.topics.push({id:'topic-D-bulk-2',subjectId:'subject-topic-D-bulk',name:'Bulk topic B',notes:'',
+    reviewCount:0,streak:0,lapses:0,dueDate:'',archived:false});
+  bulkState.history.push({id:'history-D-bulk',topicId:'topic-D-bulk-2',rating:4,reviewedAt:'2026-11-29',
+    intervalDays:7,dueDate:'2026-12-06',note:'Bulk deletion dependency'});
+  const bulkSeed=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,bulkState,resetFeatures,null,true);
+  await assertSavePath('bulk baseline',bulkSeed,bulkState,resetFeatures,null,true);
+
+  const bulkUpdatedState=clone(bulkState);
+  bulkUpdatedState.topics[0].dueDate='2026-11-30';
+  bulkUpdatedState.topics[1].dueDate='2026-12-01';
+  const bulkUpdate=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,bulkUpdatedState,resetFeatures,[
+    {collection:'topics',id:'topic-D-bulk',operation:'put',position:0,value:bulkUpdatedState.topics[0]},
+    {collection:'topics',id:'topic-D-bulk-2',operation:'put',position:1,value:bulkUpdatedState.topics[1]}
+  ],false);
+  await assertSavePath('bulk topic update',bulkUpdate,bulkUpdatedState,resetFeatures,
+    ['topics:topic-D-bulk:put','topics:topic-D-bulk-2:put'],false);
+
+  const bulkDeletedState=clone(bulkUpdatedState);
+  bulkDeletedState.topics=bulkDeletedState.topics.filter(topic=>topic.id!=='topic-D-bulk-2');
+  bulkDeletedState.history=bulkDeletedState.history.filter(entry=>entry.id!=='history-D-bulk');
+  const bulkDelete=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,bulkDeletedState,resetFeatures,[
+    {collection:'topics',id:'topic-D-bulk-2',operation:'delete'},
+    {collection:'history',id:'history-D-bulk',operation:'delete'}
+  ],false);
+  await assertSavePath('bulk topic/history delete',bulkDelete,bulkDeletedState,resetFeatures,
+    ['topics:topic-D-bulk-2:delete','history:history-D-bulk:delete'],false);
+  console.log('DLA-10B save-path matrix passed: topic edit, review/history pair, Study Hub, CSV/JSON imports, Undo, reset, bulk update/delete, and exact snapshot/queue/envelope binding.');
+  console.log('DLA-10B integrated durable saves, all supported app save paths, generation/cursor fencing, rollback, reload, A-B-A, deletion, dependency closure, and queue-bound regressions passed.');
 }

@@ -1656,6 +1656,33 @@ try {
   null, { timeout: 30000 });
 
 
+  // DLA-10D: hold the normal same-owner remote verification before making an ordinary edit.
+  // The local owner is already ready; only cloud verification is allowed to remain pending.
+  await page.waitForFunction(() =>
+    String(document.querySelector('#cloudStatus')?.textContent || '').trim() === 'Syncing...',
+  null, { timeout: 30000 });
+  for (let i = 0; i < 3600 && !initialARecoveryBoundaryHeld; i++) await page.waitForTimeout(25);
+  assert.equal(initialARecoveryBoundaryHeld, true,
+    'the same-owner remote verification must be held before the ordinary edit begins');
+  assert.ok([
+    'nexus_get_entity_sync_state',
+    'nexus_read_entity_operations',
+    'nexus_publish_entity_snapshot'
+  ].includes(initialARecoveryBoundaryRpc),
+  'the held request must be a recognized authenticated remote-verification RPC');
+  const heldRemoteState = await page.evaluate(ownerId => ({
+    owner: localStorage.getItem('nexus.cloud.last-user-id'),
+    auth: document.documentElement.dataset.workspaceAuth || '',
+    phase: document.documentElement.dataset.workspacePhase || '',
+    status: String(document.querySelector('#cloudStatus')?.textContent || '').trim()
+  }), ownerA);
+  assert.equal(heldRemoteState.owner, ownerA,
+    'the locally ready workspace must remain bound to Account A while its remote request is held');
+  assert.equal(heldRemoteState.auth, 'ready');
+  assert.equal(heldRemoteState.phase, 'cloud-verification');
+  assert.notEqual(heldRemoteState.status, 'Synced',
+    'a held remote request must never be represented as cloud-synced');
+  console.log('DLA10D_HELD_REMOTE_READY_STATE=' + JSON.stringify(heldRemoteState));
   const initialAPendingResult = await page.evaluate(async ({ ownerA, remoteReadTopicId }) => {
     const owner = localStorage.getItem('nexus.cloud.last-user-id');
     if (owner !== ownerA) throw new Error('Account A no longer owns the local workspace before the interrupted verification test.');
@@ -1716,6 +1743,10 @@ try {
       ownerA, Number(cursorResult.cursor.acknowledgedSequence), 1000, 1048576
     );
     const pending = window.NexusOfflineSyncQueue?.getPending(localStorage, ownerA) || null;
+    const workspaceOutbox = await window.NexusStorage.readWorkspacePendingOperations(ownerA);
+    const workspaceOperation = workspaceOutbox?.ok === true && Array.isArray(workspaceOutbox.operations)
+      ? workspaceOutbox.operations.find(item => item && item.operationId === pending?.operationId) || null
+      : null;
     const localState = JSON.parse(localStorage.getItem('recall.study.tracker.v1') || '{}');
     const localTopic = Array.isArray(localState.topics)
       ? localState.topics.find(row => String(row.id) === String(editButton.dataset.id)) : null;
@@ -1745,6 +1776,20 @@ try {
       outboxOperation: outboxChange?.operation || null,
       pending: !!pending,
       pendingOperationId: pending?.operationId || null,
+      workspaceOutboxOk: workspaceOutbox?.ok === true,
+      workspaceOperationId: workspaceOperation?.operationId || null,
+      workspaceOperationOwner: workspaceOperation?.ownerId || null,
+      workspaceOperationRecordVersion: workspaceOperation?.recordVersion ?? null,
+      workspaceOperationProtocolVersion: workspaceOperation?.protocolVersion ?? null,
+      workspaceOperationHash: workspaceOperation?.requestHash || null,
+      workspaceOperationGeneration: workspaceOperation?.generation || null,
+      workspaceOperationWorkspaceRevision: Number.isSafeInteger(Number(workspaceOperation?.workspaceRevision))
+        ? Number(workspaceOperation.workspaceRevision) : null,
+      workspaceOperationNotes: workspaceOperation?.payload?.state?.topics?.find(row =>
+        String(row.id) === String(editButton.dataset.id))?.notes ?? null,
+      saveStatus: String(document.querySelector('#saveStatus')?.textContent || '').trim(),
+      cloudStatus: String(document.querySelector('#cloudStatus')?.textContent || '').trim(),
+      workspacePhase: document.documentElement.dataset.workspacePhase || '',
       pendingLocalSequence: Number.isSafeInteger(Number(pending?.localSequence)) ? Number(pending.localSequence) : null,
       localOutboxGroupCount: Array.isArray(outbox?.groups) ? outbox.groups.length : 0,
       outboxOwner: outbox?.ownerId || null,
@@ -1781,20 +1826,28 @@ try {
     'the exact local edit must be present in the durable Delta outbox before handoff');
   assert.equal(initialAPendingResult.outboxOperation, 'put');
   assert.equal(initialAPendingResult.outboxOwner, ownerA);
+  assert.equal(initialAPendingResult.workspaceOutboxOk, true,
+    'the real topic-edit path must expose its versioned IndexedDB workspace-operation envelope');
+  assert.equal(initialAPendingResult.workspaceOperationId, initialAPendingResult.pendingOperationId,
+    'the legacy snapshot queue and versioned envelope must share the exact operation ID');
+  assert.equal(initialAPendingResult.workspaceOperationOwner, ownerA);
+  assert.equal(initialAPendingResult.workspaceOperationRecordVersion, 1);
+  assert.equal(initialAPendingResult.workspaceOperationProtocolVersion, 1);
+  assert.match(initialAPendingResult.workspaceOperationHash || '', /^[a-f0-9]{64}$/,
+    'the app-level save must retain its stable request hash');
+  assert.equal(initialAPendingResult.workspaceOperationGeneration, initialAPendingResult.projectionGeneration,
+    'the operation envelope must bind to the active owner-scoped projection generation');
+  assert.equal(initialAPendingResult.workspaceOperationWorkspaceRevision, initialAPendingResult.projectionWorkspaceRevision,
+    'the operation envelope must bind to the exact committed workspace revision');
+  assert.equal(initialAPendingResult.workspaceOperationNotes, expectedAccountANotes,
+    'the operation envelope must contain the exact accepted topic edit');
+  assert.equal(initialAPendingResult.saveStatus, 'Saved on this device',
+    'the UI may report Saved only after the IndexedDB transaction completes');
+  assert.notEqual(initialAPendingResult.cloudStatus, 'Synced',
+    'local durability must not be confused with remote cloud verification');
+  assert.equal(initialAPendingResult.workspacePhase, 'cloud-verification');
   assert.equal(initialAPendingResult.outboxGeneration, initialAPendingResult.cursorGeneration,
     'the parked edit must be tied to the active owner-bound manifest generation');
-  await page.waitForFunction(() =>
-    String(document.querySelector('#cloudStatus')?.textContent || '').trim() === 'Syncing...',
-  null, { timeout: 30000 });
-  for (let i = 0; i < 3600 && !initialARecoveryBoundaryHeld; i++) await page.waitForTimeout(25);
-  assert.equal(initialARecoveryBoundaryHeld, true,
-    'the test must hold Account A at an authenticated recovery read or snapshot-publication boundary');
-  assert.ok([
-    'nexus_get_entity_sync_state',
-    'nexus_read_entity_operations',
-    'nexus_publish_entity_snapshot'
-  ].includes(initialARecoveryBoundaryRpc),
-  'the held Account A boundary must be a recognized remote-state, operation-read, or snapshot-publication RPC');
   const uncachedBState = await page.evaluate(ownerId => ({
     pending: window.NexusOfflineSyncQueue.getPending(localStorage, ownerId),
     base: window.NexusOfflineSyncQueue.getBase(localStorage, ownerId)
@@ -2227,112 +2280,10 @@ try {
       navigationDuringSyncEvidence.topicCards > 0);
     console.log('DLA-09E_NAVIGATION_DURING_SYNC=' + JSON.stringify(navigationDuringSyncEvidence));
 
-    const heldEditNotes = 'DLA10D held remote edit ' + Date.now().toString(36);
-    const heldEditTopicId = String(recoveryFailureContext.editedTopicId);
-    await page.locator('button[data-view="topics"]').click();
-    await page.locator('button[data-action="edit-topic"][data-id="' + heldEditTopicId + '"]').click();
-    await page.locator('#topicNotesInput').fill(heldEditNotes);
-    await page.locator('#topicForm button[type="submit"]').click();
-    await page.waitForFunction(({ ownerId, topicId, notes }) => {
-      try {
-        const workspace = JSON.parse(localStorage.getItem('recall.study.tracker.v1') || '{}');
-        const topic = (workspace.topics || []).find(item => String(item.id) === topicId);
-        const pending = window.NexusOfflineSyncQueue.getPending(localStorage, ownerId);
-        const pendingTopic = pending?.payload?.state?.topics?.find(item => String(item.id) === topicId);
-        const saveStatus = String(document.querySelector('#saveStatus')?.textContent || '').trim();
-        return localStorage.getItem('nexus.cloud.last-user-id') === ownerId &&
-          topic?.notes === notes &&
-          pending?.ownerUserId === ownerId &&
-          pendingTopic?.notes === notes &&
-          saveStatus === 'Saved on this device';
-      } catch (_) { return false; }
-    }, { ownerId: ownerA, topicId: heldEditTopicId, notes: heldEditNotes }, { timeout: 30000 });
-    await page.waitForFunction(async ({ ownerId, topicId, notes }) => {
-      try {
-        const recovery = await window.NexusStorage.readWorkspaceEntityDeltaRecoveryState(ownerId);
-        return recovery?.ok === true && Array.isArray(recovery.outbox?.groups) &&
-          recovery.outbox.groups.some(group => Array.isArray(group.changes) &&
-            group.changes.some(change => change.collection === 'topics' &&
-              String(change.id) === topicId && change.operation === 'put' &&
-              change.value?.notes === notes));
-      } catch (_) { return false; }
-    }, { ownerId: ownerA, topicId: heldEditTopicId, notes: heldEditNotes }, { timeout: 30000 });
-    const heldEditEvidence = await page.evaluate(async ({ ownerId, topicId, notes }) => {
-      const workspace = JSON.parse(localStorage.getItem('recall.study.tracker.v1') || '{}');
-      const topic = (workspace.topics || []).find(item => String(item.id) === topicId);
-      const pending = window.NexusOfflineSyncQueue.getPending(localStorage, ownerId);
-      const recovery = await window.NexusStorage.readWorkspaceEntityDeltaRecoveryState(ownerId);
-      const prefix = 'workspace-operation-outbox:' + encodeURIComponent(ownerId) + ':';
-      const database = await new Promise((resolve, reject) => {
-        const request = indexedDB.open('nexus-workspace-v1');
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error || new Error('Unable to inspect the DLA-10B workspace-operation envelope.'));
-        request.onblocked = () => reject(new Error('IndexedDB is blocked during the DLA-10B workspace-operation envelope check.'));
-      });
-      try {
-        const envelopes = await new Promise((resolve, reject) => {
-          const transaction = database.transaction(['outbox'], 'readonly');
-          const request = transaction.objectStore('outbox').getAll(
-            IDBKeyRange.bound(prefix, prefix + '\uffff'));
-          request.onsuccess = () => resolve(request.result || []);
-          request.onerror = () => reject(request.error || new Error('Unable to read the owner-scoped workspace-operation envelopes.'));
-        });
-        const envelope = envelopes.find(item => item && item.kind === 'workspace-operation' &&
-          item.ownerId === ownerId && item.operationId === pending?.operationId);
-        const deltaChange = recovery?.outbox?.groups?.flatMap(group => group.changes || [])
-          .find(change => change.collection === 'topics' && String(change.id) === topicId &&
-            change.operation === 'put' && change.value?.notes === notes);
-        const envelopeTopic = envelope?.payload?.state?.topics?.find(item => String(item.id) === topicId);
-        return {
-          owner: localStorage.getItem('nexus.cloud.last-user-id'),
-          localNotes: topic?.notes || null,
-          pendingNotes: pending?.payload?.state?.topics?.find(item => String(item.id) === topicId)?.notes || null,
-          pendingOperationId: pending?.operationId || null,
-          envelopeFound: !!envelope,
-          envelopeOwner: envelope?.ownerId || null,
-          envelopeOperationId: envelope?.operationId || null,
-          envelopeNotes: envelopeTopic?.notes || null,
-          envelopeHash: envelope?.requestHash || null,
-          envelopeGeneration: envelope?.generation || null,
-          envelopeWorkspaceRevision: Number.isSafeInteger(Number(envelope?.workspaceRevision))
-            ? Number(envelope.workspaceRevision) : null,
-          recoveryOk: recovery?.ok === true,
-          recoveryGeneration: recovery?.activeGeneration || null,
-          recoveryWorkspaceRevision: Number.isSafeInteger(Number(recovery?.workspaceRevision))
-            ? Number(recovery.workspaceRevision) : null,
-          deltaEditPresent: !!deltaChange,
-          cloudStatus: String(document.querySelector('#cloudStatus')?.textContent || '').trim(),
-          saveStatus: String(document.querySelector('#saveStatus')?.textContent || '').trim()
-        };
-      } finally {
-        database.close();
-      }
-    }, { ownerId: ownerA, topicId: heldEditTopicId, notes: heldEditNotes });
-    assert.equal(heldEditEvidence.owner, ownerA,
-      'an ordinary edit during a held remote request must remain bound to Account A');
-    assert.equal(heldEditEvidence.localNotes, heldEditNotes,
-      'the held-request edit must be present in the live local workspace');
-    assert.equal(heldEditEvidence.pendingNotes, heldEditNotes,
-      'the held-request edit must be present in the legacy snapshot queue');
-    assert.equal(heldEditEvidence.envelopeFound, true,
-      'the held-request edit must have its atomic workspace-operation envelope before the UI reports saved');
-    assert.equal(heldEditEvidence.envelopeOwner, ownerA);
-    assert.equal(heldEditEvidence.envelopeOperationId, heldEditEvidence.pendingOperationId,
-      'the legacy snapshot queue and versioned operation envelope must identify the same accepted edit');
-    assert.equal(heldEditEvidence.envelopeNotes, heldEditNotes);
-    assert.match(heldEditEvidence.envelopeHash || '', /^[a-f0-9]{64}$/);
-    assert.equal(heldEditEvidence.envelopeGeneration, heldEditEvidence.recoveryGeneration);
-    assert.equal(heldEditEvidence.envelopeWorkspaceRevision, heldEditEvidence.recoveryWorkspaceRevision);
-    assert.equal(heldEditEvidence.recoveryOk, true);
-    assert.equal(heldEditEvidence.deltaEditPresent, true,
-      'the held-request edit must remain in the owner-bound Delta outbox');
-    assert.equal(heldEditEvidence.saveStatus, 'Saved on this device',
-      'the UI may report Saved only after the IndexedDB transaction commits');
-    assert.notEqual(heldEditEvidence.cloudStatus, 'Synced',
-      'a held remote request must not be represented as cloud-synced');
-    recoveryFailureContext.expectedNotes = heldEditNotes;
-    recoveryFailureContext.pendingOperationId = heldEditEvidence.pendingOperationId;
-    console.log('DLA10D_EDIT_DURING_HELD_REMOTE_REQUEST=' + JSON.stringify(heldEditEvidence));
+    // DLA-09 intentionally keeps new workspace writes locked while a cursor-mismatch
+    // recovery candidate is staged. The DLA-10D ordinary-edit case is exercised above,
+    // during a held remote verification with a locally ready owner. Keep this recovery
+    // phase read-only so it cannot bypass the DLA-09 proof-bound acknowledgement boundary.
   } finally {
     if (releaseReturnARead) releaseReturnARead();
     await page.unroute(initialAReadPattern, holdReturnARead);

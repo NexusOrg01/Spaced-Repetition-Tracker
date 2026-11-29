@@ -92,6 +92,50 @@ nodes.get('closeUndoBtn').listeners.click();
 assert.equal(notifications.undoState,null);
 assert.equal(nodes.get('toast').classList.contains('show'),false);
 
+let resolveDurableNotification;
+const durableNotificationPromise=new Promise(resolve=>{resolveDurableNotification=resolve;});
+const durableNodes=new Map([['toast',element()],['toastText',element()],['undoBtn',element()]]);
+const durableNotifications={
+ undoState:null,undoTimer:null,toastTimer:null,undoSilent:false,
+ document:{getElementById:id=>durableNodes.get(id)||null},
+ window:{confirm:()=>true,NexusPendingDurableSaveNotification:durableNotificationPromise},
+ clearTimeout(){},setTimeout(){return 1;},confirm:()=>true,state:{history:[]},
+ startUndoHistoryChange(){},startUndoWorkspaceReplace(){},save(){},renderAll(){},
+ STORAGE_KEY:'test',OLD_KEYS:[],localStorage:{removeItem(){}},baseState(){return{};},prompt(){},alert(){}
+};
+vm.createContext(durableNotifications);
+vm.runInContext(appCore.slice(notifyOpen,notifyEnd+('\n  })();').length),durableNotifications);
+durableNotifications.window.notify('Backup restored.',false);
+assert.equal(durableNodes.get('toastText').textContent,'',
+  'a non-undoable success message must not appear before the durable save promise resolves');
+assert.equal(durableNodes.get('toast').classList.contains('show'),false,
+  'the success toast must remain hidden while IndexedDB is still committing');
+resolveDurableNotification({durable:true});
+await Promise.resolve();await Promise.resolve();
+assert.equal(durableNodes.get('toastText').textContent,'Backup restored.',
+  'the success toast may appear only after the durable save promise resolves');
+assert.equal(durableNodes.get('toast').classList.contains('show'),true);
+
+let rejectDurableNotification;
+const failedDurableNotificationPromise=new Promise((resolve,reject)=>{rejectDurableNotification=reject;});
+const failedDurableNodes=new Map([['toast',element()],['toastText',element()],['undoBtn',element()]]);
+const failedDurableNotifications={
+ undoState:null,undoTimer:null,toastTimer:null,undoSilent:false,
+ document:{getElementById:id=>failedDurableNodes.get(id)||null},
+ window:{confirm:()=>true,NexusPendingDurableSaveNotification:failedDurableNotificationPromise},
+ clearTimeout(){},setTimeout(){return 1;},confirm:()=>true,state:{history:[]},
+ startUndoHistoryChange(){},startUndoWorkspaceReplace(){},save(){},renderAll(){},
+ STORAGE_KEY:'test',OLD_KEYS:[],localStorage:{removeItem(){}},baseState(){return{};},prompt(){},alert(){}
+};
+vm.createContext(failedDurableNotifications);
+vm.runInContext(appCore.slice(notifyOpen,notifyEnd+('\n  })();').length),failedDurableNotifications);
+failedDurableNotifications.window.notify('Backup restored.',false);
+rejectDurableNotification(new Error('Synthetic IndexedDB transaction failure'));
+await Promise.resolve();await Promise.resolve();
+assert.equal(failedDurableNodes.get('toastText').textContent,'',
+  'a failed durable transaction must never release the success notification');
+assert.equal(failedDurableNodes.get('toast').classList.contains('show'),false);
+
 const undoStart=appCore.indexOf('  function undo(){');
 const undoEnd=appCore.indexOf('\n  function subjectFor',undoStart);
 assert.ok(undoStart>=0&&undoEnd>undoStart);
@@ -288,4 +332,4 @@ assert.ok(workspaceSaveEvent&&workspaceSaveEvent.options.replaceEntities===true,
 assert.ok(workspaceUndoEvents.includes('render-hub'),
  'Undo must refresh the Study Hub after restoring its in-memory records');
 
-console.log('Undo lifecycle tests passed: 15-second expiry, Undo-only notification, feature restoration, all four Study Hub delete types, and bounded stream-cascade entity tombstones.');
+console.log('Undo lifecycle tests passed: durable-save notification gating, 15-second expiry, Undo-only notification, feature restoration, all four Study Hub delete types, and bounded stream-cascade entity tombstones.');
