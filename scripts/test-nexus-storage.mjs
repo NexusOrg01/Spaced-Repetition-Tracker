@@ -3554,6 +3554,48 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.deepEqual(afterReload.operations.map(item=>item.operationId),[retryOutbox.operations[0].operationId]);
   assert.equal(reloadedQueue.getPending(reloaded.context.window.localStorage,ownerA).operationId,
     retryOutbox.operations[0].operationId,'legacy snapshot compatibility must survive reload');
+  const beforeOperationAcknowledgement=await reloaded.api.getWorkspace(ownerA);
+  const refusedAcknowledgement=await reloaded.api.acknowledgeWorkspacePendingOperations(ownerA,{
+    mode:'snapshot',workspaceRevision:beforeOperationAcknowledgement.workspaceRevision,
+    storageRevision:beforeOperationAcknowledgement.revision,
+    latestOperationId:retryOutbox.operations[0].operationId,
+    latestRequestHash:retryOutbox.operations[0].requestHash,
+    latestSequence:retryOutbox.operations[0].sequence,
+    snapshotUpdatedAt:'unverified-snapshot'
+  });
+  assert.equal(refusedAcknowledgement.ok,false,
+    'a durable workspace operation must never be acknowledged without verified remote read-back');
+  assert.equal(refusedAcknowledgement.reason,'workspace_outbox_remote_delivery_unverified');
+  const staleRevisionAcknowledgement=await reloaded.api.acknowledgeWorkspacePendingOperations(ownerA,{
+    mode:'snapshot',workspaceRevision:beforeOperationAcknowledgement.workspaceRevision,
+    storageRevision:beforeOperationAcknowledgement.revision+1,
+    latestOperationId:retryOutbox.operations[0].operationId,
+    latestRequestHash:retryOutbox.operations[0].requestHash,
+    latestSequence:retryOutbox.operations[0].sequence,
+    snapshotUpdatedAt:'verified-snapshot',remoteReadbackVerified:true,localWorkspaceMatched:true
+  });
+  assert.equal(staleRevisionAcknowledgement.ok,false,
+    'a concurrent workspace commit must fence an older snapshot delivery acknowledgement');
+  assert.equal(staleRevisionAcknowledgement.reason,'workspace_outbox_workspace_changed');
+  const verifiedAcknowledgement=await reloaded.api.acknowledgeWorkspacePendingOperations(ownerA,{
+    mode:'snapshot',workspaceRevision:beforeOperationAcknowledgement.workspaceRevision,
+    storageRevision:beforeOperationAcknowledgement.revision,
+    latestOperationId:retryOutbox.operations[0].operationId,
+    latestRequestHash:retryOutbox.operations[0].requestHash,
+    latestSequence:retryOutbox.operations[0].sequence,
+    snapshotUpdatedAt:'verified-snapshot-readback',remoteReadbackVerified:true,localWorkspaceMatched:true
+  });
+  assert.equal(verifiedAcknowledgement.ok,true,
+    'a verified snapshot should atomically acknowledge the exact latest workspace operation');
+  assert.equal(verifiedAcknowledgement.acknowledgedCount,1);
+  const acknowledgedOperations=await reloaded.api.readWorkspacePendingOperations(ownerA);
+  assert.equal(acknowledgedOperations.ok,true);
+  assert.equal(acknowledgedOperations.operations.length,0,
+    'acknowledged operations must leave the pending read path after durable commit');
+  const acknowledgedRow=getReloadedOutboxRows().get('workspace-operation-outbox:'+encodeURIComponent(ownerA)+':'+retryOutbox.operations[0].operationId);
+  assert.equal(acknowledgedRow.deliveryState,'acknowledged');
+  assert.equal(acknowledgedRow.acknowledgement.mode,'snapshot');
+  assert.equal(acknowledgedRow.acknowledgement.requestHash,retryOutbox.operations[0].requestHash);
 
   // Run the supported-save matrix before the intentional queue-overflow rejection.
   // The overflow test is the final write in this Fake IndexedDB fixture because its

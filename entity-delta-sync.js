@@ -279,6 +279,68 @@
       changeCount:totalChanges,bytes:totalBytes};
   }
 
+
+  async function yieldToBackground(signal){
+    await new Promise(resolve=>{
+      const schedule=root&&typeof root.setTimeout==='function'?root.setTimeout.bind(root):setTimeout;
+      schedule(resolve,0);
+    });
+    if(signal&&signal.aborted){
+      const error=signal.reason instanceof Error?signal.reason:new Error('Cooperative Delta reconstruction was cancelled.');
+      if(!error.code)error.code='NEXUS_SYNC_CANCELLED';
+      throw error;
+    }
+  }
+
+  async function reconstructRemoteSnapshotCooperatively(basePayload,groups,afterRevision,expectedHead,limits={}){
+    const after=safeInteger(afterRevision),head=safeInteger(expectedHead),
+      maxGroups=boundedLimit(limits.maxGroups,MAX_RECONCILIATION_GROUPS,MAX_RECONCILIATION_GROUPS),
+      maxChanges=boundedLimit(limits.maxChanges,MAX_RECONCILIATION_CHANGES,MAX_RECONCILIATION_CHANGES),
+      maxBytes=boundedLimit(limits.maxBytes,MAX_RECONCILIATION_BYTES,MAX_RECONCILIATION_BYTES,1024),
+      yieldEveryGroups=boundedLimit(limits.yieldEveryGroups,24,64);
+    if(!isRecord(basePayload)||!isRecord(basePayload.state)||!isRecord(basePayload.featureState)||
+       !Array.isArray(groups)||after===null||head===null||head<after){
+      return {ok:false,snapshotRequired:true,reason:'invalid_reconciliation_snapshot_inputs'};
+    }
+    if(groups.length>maxGroups)return {ok:false,snapshotRequired:true,reason:'remote_reconciliation_group_limit'};
+    let payload=basePayload,throughRevision=after,totalChanges=0,totalBytes=0,processedGroups=0;
+    for(let offset=0;offset<groups.length;offset+=yieldEveryGroups){
+      if(limits.signal&&limits.signal.aborted){
+        const error=limits.signal.reason instanceof Error?limits.signal.reason:new Error('Cooperative Delta reconstruction was cancelled.');
+        if(!error.code)error.code='NEXUS_SYNC_CANCELLED';
+        throw error;
+      }
+      const batch=groups.slice(offset,offset+yieldEveryGroups);
+      const batchHead=safeInteger(batch[batch.length-1]&&batch[batch.length-1].revision);
+      const rebuilt=reconstructRemoteSnapshot(payload,batch,throughRevision,batchHead,{
+        maxGroups:yieldEveryGroups,maxChanges:Math.max(1,maxChanges-totalChanges),
+        maxBytes:Math.max(1024,maxBytes-totalBytes)
+      });
+      if(!rebuilt||rebuilt.ok!==true){
+        return {...(rebuilt||{ok:false,snapshotRequired:true,reason:'remote_snapshot_reconstruction_failed'}),
+          groupCount:processedGroups,changeCount:totalChanges,bytes:totalBytes};
+      }
+      payload=rebuilt.payload;throughRevision=rebuilt.throughRevision;
+      totalChanges+=Number(rebuilt.changeCount)||0;
+      totalBytes+=Number(rebuilt.bytes)||0;
+      processedGroups+=Number(rebuilt.groupCount)||0;
+      if(totalChanges>maxChanges)return {ok:false,snapshotRequired:true,
+        reason:'remote_reconciliation_change_limit',groupCount:processedGroups,
+        changeCount:totalChanges,bytes:totalBytes};
+      if(totalBytes>maxBytes)return {ok:false,snapshotRequired:true,
+        reason:'remote_reconciliation_byte_limit',groupCount:processedGroups,
+        changeCount:totalChanges,bytes:totalBytes};
+      if(offset+yieldEveryGroups<groups.length)await yieldToBackground(limits.signal||null);
+    }
+    if(throughRevision!==head){
+      return {ok:false,snapshotRequired:true,reason:'remote_reconciliation_incomplete',
+        throughRevision,expectedHeadRevision:head,groupCount:processedGroups,
+        changeCount:totalChanges,bytes:totalBytes};
+    }
+    return {ok:true,payload,throughRevision,groupCount:processedGroups,
+      changeCount:totalChanges,bytes:totalBytes,cooperative:true};
+  }
+
   function verifyPendingLocalChangesPreserved(basePayload,localPayload,candidatePayload,groups,conflicts){
     if(!isRecord(basePayload)||!isRecord(basePayload.state)||!isRecord(basePayload.featureState)||
        !isRecord(localPayload)||!isRecord(localPayload.state)||!isRecord(localPayload.featureState)||
@@ -1378,7 +1440,9 @@
           const remoteGroupsAtCursor=groups.filter(group=>Number(group.revision)<=cursorPublish);
           const commonBase=cursorPublish===snapshot
             ?{ok:true,payload:remoteBasePayload}
-            :reconstructRemoteSnapshot(remoteBasePayload,remoteGroupsAtCursor,snapshot,cursorPublish);
+            :await reconstructRemoteSnapshotCooperatively(remoteBasePayload,remoteGroupsAtCursor,snapshot,cursorPublish,{
+              maxGroups,maxBytes,signal:recoveryOptions.signal
+            });
           if(!commonBase||commonBase.ok!==true){
             return {ok:false,retryable:true,snapshotRequired:true,
               reason:commonBase&&commonBase.reason||'pending_outbox_common_base_reconstruction_failed'};
@@ -1480,7 +1544,9 @@
           const overlayHead=safeInteger(head+overlayGroups.length);
           if(overlayHead===null)return {ok:false,retryable:true,snapshotRequired:true,
             reason:'pending_outbox_candidate_revision_unavailable'};
-          const overlay=reconstructRemoteSnapshot(prepared.payload,overlayGroups,head,overlayHead);
+          const overlay=await reconstructRemoteSnapshotCooperatively(prepared.payload,overlayGroups,head,overlayHead,{
+            signal:recoveryOptions.signal
+          });
           if(!overlay||overlay.ok!==true)return {ok:false,retryable:true,snapshotRequired:true,
             reason:'pending_outbox_candidate_reconstruction_failed',
             outboxReason:overlay&&overlay.reason||'unknown'};
@@ -2639,6 +2705,7 @@
             return {ok:false,retryable:true,reason:'local_publish_made_no_progress',
               appliedCount,publishedCount,acknowledgedCount,rounds:round+1,cursorRecovery};
           }
+          await yieldToBackground(syncOptions.signal||null);
           continue;
         }
         const snapshotCompaction=await compactIdleSnapshot(owner,syncOptions);
@@ -2656,5 +2723,5 @@
   }
 
   root.NexusEntityDeltaSync=Object.freeze({createClient,validateRemotePage,reconstructRemoteSnapshot,
-    prepareSnapshotReconciliation,prepareSnapshotReconciliationFromBases});
+    reconstructRemoteSnapshotCooperatively,prepareSnapshotReconciliation,prepareSnapshotReconciliationFromBases});
 })(typeof window!=='undefined'?window:globalThis);

@@ -1168,6 +1168,7 @@
                 pendingRecoveryIntentId:recoveryIntentId,pendingRowCount:rowCount,
                 pendingCounts:counts,pendingPositionBounds:positionBounds,
                 pendingSourceRevision:revision,pendingSourceWorkspaceRevision:sourceWorkspaceRevision,
+                pendingSourceWorkspaceSnapshotRevision:sourceWorkspaceSnapshotRevision,
                 migrationStatus:'recovery-staged',updatedAt:timestamp()});
               store.put({...intent,phase:intent.phase==='prepared'?'staged':intent.phase,pendingGeneration:generation,
                 sourceRevision:revision,sourceWorkspaceRevision,updatedAt:timestamp()});
@@ -1179,7 +1180,7 @@
             key:manifestKey,ownerId:owner,status:'ready',formatVersion:1,migrationStatus:null,
             activeGeneration:generation,pendingGeneration:null,pendingRecoveryIntentId:null,
             rowCount,counts,positionBounds,sourceRevision:revision,
-            sourceWorkspaceRevision,updatedAt:timestamp()
+            sourceWorkspaceRevision,sourceWorkspaceSnapshotRevision,updatedAt:timestamp()
           });
           set({staged:false,generation,rowCount,counts,sourceRevision:revision,sourceWorkspaceRevision});
         };
@@ -1780,7 +1781,7 @@
     return rows.filter(row=>row&&row.ownerId===owner&&
       row.generation===manifest.activeGeneration&&row.kind==='change'&&Number(row.sequence)>after);
   }
-  async function readWorkspacePendingOperations(ownerId,limit=100){
+  async function readWorkspacePendingOperations(ownerId,limit=100,options={}){
     const owner=entityOwnerKey(ownerId),size=Math.max(1,Math.min(MAX_PENDING_WORKSPACE_OPERATIONS,Math.floor(Number(limit)||100)));
     if(!owner||!enabled||!database||entityRemovalOwners.has(owner))return {ok:false,reason:'workspace_outbox_owner_unavailable'};
     const range=entityPrefixRange(workspaceOperationOutboxPrefix(owner));
@@ -1812,6 +1813,7 @@
     const failRead=(reason)=>({ok:false,ownerId:owner,reason,operations:unresolved});
     if(rows.length>MAX_PENDING_WORKSPACE_OPERATIONS)return failRead('workspace_outbox_limit_exceeded');
     const manifest=snapshot.manifest,workspace=snapshot.workspace,cursor=snapshot.cursor;
+    const allowSnapshotRead=options&&options.allowStaleProjection===true&&options.mode==='snapshot';
     if(!manifest||manifest.ownerId!==owner||manifest.status!=='ready'||
        typeof manifest.activeGeneration!=='string'||!manifest.activeGeneration){
       return failRead('workspace_outbox_generation_unavailable');
@@ -1823,13 +1825,25 @@
       :(workspace.revision!==null&&workspace.revision!==undefined&&
         Number.isSafeInteger(Number(workspace.revision))?Number(workspace.revision):null);
     const projectionRevision=Number(manifest.sourceWorkspaceRevision);
-    if(!Number.isSafeInteger(workspaceRevision)||!Number.isSafeInteger(projectionRevision)||
-       projectionRevision>workspaceRevision||
-       unresolved.some(row=>!Number.isSafeInteger(Number(row.workspaceRevision))||
-         Number(row.workspaceRevision)>projectionRevision)){
+    const projectionSnapshotRevision=manifest.sourceWorkspaceSnapshotRevision===undefined||
+      manifest.sourceWorkspaceSnapshotRevision===null?null:Number(manifest.sourceWorkspaceSnapshotRevision);
+    const projectionStale=!Number.isSafeInteger(workspaceRevision)||
+      !Number.isSafeInteger(projectionRevision)||projectionRevision>workspaceRevision||
+      unresolved.some(row=>!Number.isSafeInteger(Number(row.workspaceRevision))||
+        Number(row.workspaceRevision)>(Number.isSafeInteger(projectionRevision)?projectionRevision:-1));
+    const snapshotProjectionStale=projectionSnapshotRevision!==null&&
+      (!Number.isSafeInteger(projectionSnapshotRevision)||
+       !Number.isSafeInteger(Number(workspace.revision))||
+       projectionSnapshotRevision!==Number(workspace.revision));
+    if((projectionStale||snapshotProjectionStale)&&!allowSnapshotRead){
       return failRead('workspace_outbox_projection_stale');
     }
-    if(cursor){
+    if(allowSnapshotRead&&(!Number.isSafeInteger(workspaceRevision)||
+       unresolved.some(row=>!Number.isSafeInteger(Number(row.workspaceRevision))||
+         Number(row.workspaceRevision)>workspaceRevision))){
+      return failRead('workspace_outbox_workspace_revision_mismatch');
+    }
+    if(cursor&&!allowSnapshotRead){
       const publishRevision=Number(cursor.publishRevision),remoteHeadRevision=Number(cursor.remoteHeadRevision),
         acknowledgedSequence=Number(cursor.acknowledgedSequence);
       const cursorWorkspaceRevision=cursor.workspaceRevision!==null&&cursor.workspaceRevision!==undefined
@@ -1871,16 +1885,167 @@
       cursor:cursor||null,operations:operations.slice(0,size),hasMore:operations.length>size};
   }
 
+
+  async function acknowledgeWorkspacePendingOperations(ownerId,proof={}){
+    const owner=entityOwnerKey(ownerId),mode=String(proof&&proof.mode||''),
+      expectedWorkspaceRevision=Number(proof&&proof.workspaceRevision),
+      expectedStorageRevision=Number(proof&&proof.storageRevision);
+    if(!owner||!['delta','snapshot'].includes(mode)||
+       !Number.isSafeInteger(expectedWorkspaceRevision)||expectedWorkspaceRevision<0||
+       !Number.isSafeInteger(expectedStorageRevision)||expectedStorageRevision<0){
+      return {ok:false,reason:'workspace_outbox_acknowledgement_proof_invalid',acknowledgedCount:0};
+    }
+    if(!enabled||!database||committedOwnerId!==owner||entityRemovalOwners.has(owner)){
+      return {ok:false,reason:'workspace_outbox_owner_unavailable',acknowledgedCount:0};
+    }
+    const range=entityPrefixRange(workspaceOperationOutboxPrefix(owner));
+    if(!range)return {ok:false,reason:'workspace_outbox_key_range_unavailable',acknowledgedCount:0};
+    if(proof.remoteReadbackVerified!==true||
+       (mode==='snapshot'&&(proof.localWorkspaceMatched!==true||
+         typeof proof.snapshotUpdatedAt!=='string'||!proof.snapshotUpdatedAt))||
+       (mode==='delta'&&(proof.deltaOutboxEmpty!==true||
+         typeof proof.snapshotUpdatedAt!=='string'||!proof.snapshotUpdatedAt||
+         !Number.isSafeInteger(Number(proof.serverRevision))||
+         !Number.isSafeInteger(Number(proof.serverHeadRevision))||
+         Number(proof.serverRevision)<0||
+         Number(proof.serverHeadRevision)!==Number(proof.serverRevision)))){
+      return {ok:false,reason:'workspace_outbox_remote_delivery_unverified',acknowledgedCount:0};
+    }
+    return transaction(['migrationMeta',WORKSPACES,'outbox'],'readwrite',(tx,set)=>{
+      const meta=tx.objectStore('migrationMeta'),workspaces=tx.objectStore(WORKSPACES),
+        outbox=tx.objectStore('outbox');
+      const values={manifest:null,cursor:null,workspace:null,rows:null};
+      let remaining=mode==='delta'?4:3,finished=false;
+      const finish=()=>{
+        remaining--;
+        if(remaining!==0||finished)return;
+        finished=true;
+        if(!enabled||committedOwnerId!==owner||entityRemovalOwners.has(owner)){
+          set({ok:false,reason:'workspace_outbox_owner_changed',acknowledgedCount:0});return;
+        }
+        const manifest=values.manifest,workspace=values.workspace,rows=values.rows||[];
+        if(rows.length>MAX_PENDING_WORKSPACE_OPERATIONS||
+           rows.some(row=>!row||row.kind!=='workspace-operation'||row.ownerId!==owner||
+             typeof row.key!=='string'||!row.key.startsWith(workspaceOperationOutboxPrefix(owner)))){
+          set({ok:false,reason:'workspace_outbox_invalid_owner_record',acknowledgedCount:0});return;
+        }
+        const unresolved=rows.filter(row=>row.deliveryState!=='acknowledged');
+        if(!unresolved.length){
+          set({ok:true,ownerId:owner,mode,acknowledgedCount:0,
+            workspaceRevision:expectedWorkspaceRevision,storageRevision:expectedStorageRevision});
+          return;
+        }
+        if(!manifest||manifest.ownerId!==owner||manifest.status!=='ready'||
+           typeof manifest.activeGeneration!=='string'||!manifest.activeGeneration||
+           !validWorkspaceRow(workspace,owner)){
+          set({ok:false,reason:'workspace_outbox_projection_unavailable',acknowledgedCount:0});return;
+        }
+        const currentWorkspaceRevision=workspace.workspaceRevision!==null&&
+          workspace.workspaceRevision!==undefined&&
+          Number.isSafeInteger(Number(workspace.workspaceRevision))
+          ?Number(workspace.workspaceRevision)
+          :(Number.isSafeInteger(Number(workspace.revision))?Number(workspace.revision):null);
+        const currentStorageRevision=Number(workspace.revision);
+        if(currentWorkspaceRevision!==expectedWorkspaceRevision||
+           currentStorageRevision!==expectedStorageRevision){
+          set({ok:false,reason:'workspace_outbox_workspace_changed',acknowledgedCount:0});return;
+        }
+        if(mode==='delta'){
+          const projectionSnapshotRevision=Number(manifest.sourceWorkspaceSnapshotRevision);
+          if(Number(manifest.sourceWorkspaceRevision)!==currentWorkspaceRevision||
+             !Number.isSafeInteger(projectionSnapshotRevision)||
+             projectionSnapshotRevision!==currentStorageRevision){
+            set({ok:false,reason:'workspace_outbox_projection_not_current',acknowledgedCount:0});return;
+          }
+          const cursor=values.cursor,publishRevision=Number(proof.serverRevision),
+            headRevision=Number(proof.serverHeadRevision);
+          if(!cursor||cursor.key!==entityDeltaCursorKey(owner)||cursor.ownerId!==owner||
+             cursor.protocolVersion!==1||cursor.generation!==manifest.activeGeneration||
+             Number(cursor.workspaceRevision)!==currentWorkspaceRevision||
+             cursor.snapshotUpdatedAt!==proof.snapshotUpdatedAt||
+             Number(cursor.publishRevision)!==publishRevision||
+             Number(cursor.remoteHeadRevision)!==headRevision||
+             cursor.requiresPull!==false){
+            set({ok:false,reason:'workspace_outbox_delta_cursor_not_current',acknowledgedCount:0});return;
+          }
+        }
+        const sorted=unresolved.slice().sort((a,b)=>Number(a.sequence)-Number(b.sequence));
+        let previousSequence=0;
+        const allIds=new Set(rows.filter(row=>typeof row.operationId==='string').map(row=>row.operationId));
+        for(const row of sorted){
+          if(row.recordVersion!==1||row.protocolVersion!==1||
+             row.generation!==manifest.activeGeneration||
+             !Number.isSafeInteger(Number(row.workspaceRevision))||
+             Number(row.workspaceRevision)>currentWorkspaceRevision||
+             !Number.isSafeInteger(Number(row.sequence))||Number(row.sequence)<=previousSequence||
+             typeof row.operationId!=='string'||!row.operationId||
+             typeof row.requestHash!=='string'||!/^[a-f0-9]{64}$/.test(row.requestHash)||
+             !Array.isArray(row.dependsOn)||
+             !['pending','in_flight','awaiting_receipt'].includes(row.deliveryState)||
+             (row.storageRevision!==undefined&&
+              (!Number.isSafeInteger(Number(row.storageRevision))||
+               Number(row.storageRevision)>currentStorageRevision))||
+             row.dependsOn.some(id=>typeof id!=='string'||!allIds.has(id))){
+            set({ok:false,reason:'workspace_outbox_operation_not_acknowledgeable',acknowledgedCount:0});return;
+          }
+          previousSequence=Number(row.sequence);
+        }
+        const latest=sorted[sorted.length-1];
+        if(!latest||latest.operationId!==proof.latestOperationId||
+           latest.requestHash!==proof.latestRequestHash||
+           Number(latest.sequence)!==Number(proof.latestSequence)||
+           Number(latest.storageRevision)!==currentStorageRevision){
+          set({ok:false,reason:'workspace_outbox_latest_operation_changed',acknowledgedCount:0});return;
+        }
+        const acknowledgedAt=timestamp(),targetRevision=mode==='delta'
+          ?Number(proof.serverRevision)
+          :(Number.isSafeInteger(Number(proof.targetRevision))?Number(proof.targetRevision):null);
+        for(const row of sorted){
+          outbox.put({...row,deliveryState:'acknowledged',targetRevision,
+            acknowledgement:{
+              ownerId:owner,mode,operationId:row.operationId,requestHash:row.requestHash,
+              workspaceRevision:currentWorkspaceRevision,storageRevision:currentStorageRevision,
+              snapshotUpdatedAt:proof.snapshotUpdatedAt,
+              serverRevision:mode==='delta'?Number(proof.serverRevision):null,
+              serverHeadRevision:mode==='delta'?Number(proof.serverHeadRevision):null,
+              latestOperationId:latest.operationId,acknowledgedAt
+            },updatedAt:acknowledgedAt});
+        }
+        set({ok:true,ownerId:owner,mode,acknowledgedCount:sorted.length,
+          throughSequence:Number(latest.sequence),latestOperationId:latest.operationId,
+          workspaceRevision:currentWorkspaceRevision,storageRevision:currentStorageRevision,
+          targetRevision});
+      };
+      const manifestRequest=meta.get(entityManifestKey(owner)),
+        workspaceRequest=workspaces.get(workspaceKey(owner)),
+        rowsRequest=outbox.getAll(range,MAX_PENDING_WORKSPACE_OPERATIONS+1);
+      manifestRequest.onsuccess=()=>{values.manifest=manifestRequest.result||null;finish();};
+      workspaceRequest.onsuccess=()=>{values.workspace=workspaceRequest.result||null;finish();};
+      rowsRequest.onsuccess=()=>{values.rows=rowsRequest.result||[];finish();};
+      for(const request of [manifestRequest,workspaceRequest,rowsRequest]){
+        request.onerror=()=>{try{tx.abort();}catch(_){}};
+      }
+      if(mode==='delta'){
+        const cursorRequest=meta.get(entityDeltaCursorKey(owner));
+        cursorRequest.onsuccess=()=>{values.cursor=cursorRequest.result||null;finish();};
+        cursorRequest.onerror=()=>{try{tx.abort();}catch(_){}};
+      }
+    });
+  }
+
   async function bindWorkspacePendingOperations(ownerId){
     const owner=entityOwnerKey(ownerId);
     if(!enabled||!database||committedOwnerId!==owner||entityRemovalOwners.has(owner)){
       return {ok:false,reason:'workspace_outbox_owner_unavailable'};
     }
-    const manifest=await readEntityManifest(owner),workspaceRevision=await readWorkspaceRevision(owner);
+    const manifest=await readEntityManifest(owner),workspaceRevision=await readWorkspaceRevision(owner),
+      workspaceSnapshotRevision=await readWorkspaceSnapshotRevision(owner);
     if(!manifest||manifest.ownerId!==owner||manifest.status!=='ready'||
        typeof manifest.activeGeneration!=='string'||!manifest.activeGeneration||
        !Number.isSafeInteger(workspaceRevision)||
-       Number(manifest.sourceWorkspaceRevision)!==workspaceRevision){
+       Number(manifest.sourceWorkspaceRevision)!==workspaceRevision||
+       (manifest.sourceWorkspaceSnapshotRevision!==undefined&&
+        Number(manifest.sourceWorkspaceSnapshotRevision)!==workspaceSnapshotRevision)){
       return {ok:false,reason:'workspace_outbox_projection_not_current',boundCount:0};
     }
     const cursor=await transaction(['migrationMeta'],'readonly',(tx,set)=>{
@@ -3258,6 +3423,7 @@
       }
       const manifest=await readEntityManifest(owner);
       const workspaceRevision=await readWorkspaceRevision(owner);
+      const workspaceSnapshotRevision=await readWorkspaceSnapshotRevision(owner);
       if(queued!==entitySyncSerial)continue;
       const projectionWorkspaceRevision=manifest&&Number.isSafeInteger(Number(manifest.sourceWorkspaceRevision))
         ?Number(manifest.sourceWorkspaceRevision):null;
@@ -3266,12 +3432,25 @@
           workspaceRevision:Number.isSafeInteger(workspaceRevision)?workspaceRevision:null,
           projectionWorkspaceRevision};
       }
+      const projectionWorkspaceSnapshotRevision=manifest&&
+        manifest.sourceWorkspaceSnapshotRevision!==undefined&&
+        Number.isSafeInteger(Number(manifest.sourceWorkspaceSnapshotRevision))
+        ?Number(manifest.sourceWorkspaceSnapshotRevision):null;
       if(!Number.isSafeInteger(workspaceRevision)||projectionWorkspaceRevision!==workspaceRevision){
         return {ok:false,snapshotRequired:true,reason:'stale_entity_projection',
           workspaceRevision:Number.isSafeInteger(workspaceRevision)?workspaceRevision:null,
           projectionWorkspaceRevision};
       }
-      return {ok:true,workspaceRevision,projectionWorkspaceRevision};
+      if(projectionWorkspaceSnapshotRevision!==null&&
+         (!Number.isSafeInteger(workspaceSnapshotRevision)||
+          projectionWorkspaceSnapshotRevision!==workspaceSnapshotRevision)){
+        return {ok:false,snapshotRequired:true,reason:'stale_entity_snapshot_projection',
+          workspaceSnapshotRevision:Number.isSafeInteger(workspaceSnapshotRevision)?workspaceSnapshotRevision:null,
+          projectionWorkspaceSnapshotRevision};
+      }
+      return {ok:true,workspaceRevision,projectionWorkspaceRevision,
+        workspaceSnapshotRevision:Number.isSafeInteger(workspaceSnapshotRevision)?workspaceSnapshotRevision:null,
+        projectionWorkspaceSnapshotRevision};
     }
   }
   async function updateEntityManifest(ownerId,expectedGeneration,update){
@@ -3430,8 +3609,24 @@
         }
       }
       if(!delta.length){
+        const currentWorkspaceSnapshotRevision=await readWorkspaceSnapshotRevision(owner);
+        const snapshotsStillCurrent=typeof guardedTrackerSnapshotJson==='string'&&
+          typeof guardedFeatureSnapshotJson==='string'&&
+          cache.get(TRACKER_KEY)===guardedTrackerSnapshotJson&&
+          cache.get(FEATURE_KEY)===guardedFeatureSnapshotJson&&
+          currentWorkspaceSnapshotRevision===sourceWorkspaceSnapshotRevision;
+        if(!snapshotsStillCurrent){
+          throw new Error('The local workspace changed while its unchanged entity projection was being verified.');
+        }
+        if(Number(manifest.sourceWorkspaceSnapshotRevision)!==sourceWorkspaceSnapshotRevision){
+          await updateEntityManifest(owner,manifest.activeGeneration,current=>({
+            ...current,status:'ready',sourceRevision:sourceRevision,sourceWorkspaceRevision,
+            sourceWorkspaceSnapshotRevision,updatedAt:timestamp()
+          }));
+        }
         entitySyncError=null;entitySyncLastSuccessAt=timestamp();
-        return {ownerId:owner,mode:'unchanged',applied:0,batches:0,sourceRevision:manifest.sourceRevision};
+        return {ownerId:owner,mode:'unchanged',applied:0,batches:0,sourceRevision:manifest.sourceRevision,
+          sourceWorkspaceRevision,sourceWorkspaceSnapshotRevision};
       }
 
       const activeGeneration=manifest.activeGeneration;
@@ -3462,7 +3657,7 @@
         }
         await updateEntityManifest(owner,activeGeneration,current=>({
           ...current,status:'ready',sourceRevision:sourceRevision,sourceWorkspaceRevision,
-          lastEntitySyncAt:timestamp(),updatedAt:timestamp()
+          sourceWorkspaceSnapshotRevision,lastEntitySyncAt:timestamp(),updatedAt:timestamp()
         }));
         entitySyncError=null;entitySyncLastSuccessAt=timestamp();
         return {ownerId:owner,mode:'incremental',applied,batches,sourceRevision};
@@ -4042,6 +4237,7 @@
             positionBounds:manifest.pendingPositionBounds||{},sourceRevision:nextRevision,
             sourceWorkspaceRevision:workspaceRevision,pendingRowCount:null,pendingCounts:null,
             pendingPositionBounds:null,pendingSourceRevision:null,pendingSourceWorkspaceRevision:null,
+            sourceWorkspaceSnapshotRevision:nextRevision,pendingSourceWorkspaceSnapshotRevision:null,
             updatedAt:timestamp()});
           const cursor={key:cursorKey,ownerId:owner,protocolVersion:1,generation,workspaceRevision,
             publishRevision:snapshotRevision,acknowledgedSequence:highWatermark,
@@ -4417,7 +4613,7 @@
                 supersededCount+=1+Math.max(0,Number(row.supersededOperationCount)||0);
               }
               const envelope={key,kind:'workspace-operation',recordVersion:1,protocolVersion:1,
-                ownerId:operation.ownerId,operationId:operation.operationId,
+                ownerId:operation.ownerId,operationId:operation.operationId,storageRevision:nextRevision,
                 operationType:operation.operationType,payloadVersion:operation.payloadVersion,
                 generation:operation.generation,workspaceRevision,
                 baseRevision:operation.baseRevision,targetRevision:null,sequence:operation.sequence,
@@ -4975,6 +5171,7 @@
     waitForWorkspaceEntitySync,
     readWorkspaceEntityOutbox,
     readWorkspacePendingOperations,
+    acknowledgeWorkspacePendingOperations,
     bindWorkspacePendingOperations,
     readWorkspaceEntityOutboxGroups,
     acknowledgeWorkspaceEntityOutbox,
