@@ -864,6 +864,9 @@ async function applyWorkspaceSnapshot(nextState,rawFeatures,ownerId,parentSignal
       // the conservative behavior and rebuild rather than risk reusing stale rows.
     }finally{equivalenceScope.clear();}
   }
+  // The entity generation is authoritative when restoring from its proof. Do not
+  // increment the workspace revision; it would immediately stale that generation.
+  if(options.workspaceHydrationRecovery)unchangedDurableSnapshot=true;
   syncDiag('workspace-snapshot-current',null,{
     same:unchangedDurableSnapshot,
     semanticSame:semanticSnapshotMatch
@@ -877,7 +880,19 @@ async function applyWorkspaceSnapshot(nextState,rawFeatures,ownerId,parentSignal
      !session||!session.user||session.user.id!==applyOwnerId))throw syncCancelledError();
   const applyScope=createSyncAbortScope(parentSignal),commitStartedAt=Date.now();
   try{
-   await applyScope.race(window.NexusBackupRestoreUtils.commitLocalStorageAtomically(localStorage,entries),'atomic workspace replacement');
+   let workspaceTransactionOptions={};
+  if(options.workspaceHydrationRecovery){
+   const proof=options.workspaceHydrationRecovery;
+   if(!applyOwnerId||proof.ownerId!==applyOwnerId||typeof proof.generation!=='string'||!proof.generation||
+      !Number.isSafeInteger(Number(proof.remoteRevision)))
+    throw new Error('The pending entity snapshot recovery proof does not match the authenticated account.');
+   workspaceTransactionOptions={workspaceHydrationRecovery:{...proof,trackerSnapshotJson,featureSnapshotJson}};
+  }else if(options.clearPendingEntityHydration===true&&applyOwnerId){
+   workspaceTransactionOptions={workspaceHydrationRecovery:{ownerId:applyOwnerId,
+    clearAnyPendingMarker:true,trackerSnapshotJson,featureSnapshotJson}};
+  }
+  await applyScope.race(window.NexusBackupRestoreUtils.commitLocalStorageAtomically(
+   localStorage,entries,workspaceTransactionOptions),'atomic workspace replacement');
    syncDiag('workspace-local-commit',null,{durationMs:Date.now()-commitStartedAt,ok:true});
    if(applyEpoch!==sessionEpoch||(applyOwnerId&&sessionOwnerId!==applyOwnerId))throw syncCancelledError();
   }catch(error){
@@ -964,7 +979,9 @@ async function applyRemote(payload,ownerId,serverVersion){
   // Keep restore availability independent from the Delta-only IndexedDB projection.
   // The initialization flow immediately calls upload(), whose rollout-gated Delta
   // path rebuilds and verifies the projection before use; snapshot-mode accounts skip it.
-  await applyWorkspaceSnapshot(payload.state,payload.featureState,ownerId,null,{deferProjectionToUpload:true});
+  await applyWorkspaceSnapshot(payload.state,payload.featureState,ownerId,null,{
+   deferProjectionToUpload:true,clearPendingEntityHydration:true
+  });
   if(ownerId&&window.NexusOfflineSyncQueue){
    const appliedFeatures=window.NexusGetFeatureState?window.NexusGetFeatureState():{};
    window.NexusOfflineSyncQueue.rememberBase(localStorage,ownerId,{state,featureState:appliedFeatures},serverVersion||null);
@@ -1209,6 +1226,48 @@ async function recoverCachedWorkspaceForOfflineAccount(userId,parentSignal){
  try{await assertActiveUser(userId);}catch(_){return null;}
  const currentOwner=localStorage.getItem(OWNER_KEY)||'';
  const queue=window.NexusOfflineSyncQueue;
+ // A Delta commit and its compatibility-snapshot refresh are separate transactions.
+ // Before reading this account's cached snapshot, repair it only when a durable
+ // owner/generation/cursor marker proves that the JSON snapshot may be stale.
+ const accountStorage=window.NexusStorage;
+ if(accountStorage&&typeof accountStorage.isEnabled==='function'&&accountStorage.isEnabled()&&
+    typeof accountStorage.recoverPendingWorkspaceCompatibility==='function'){
+  const recoveryScope=createSyncAbortScope(parentSignal,60000);
+  let recovery;
+  try{
+   recovery=await recoveryScope.race(
+    accountStorage.recoverPendingWorkspaceCompatibility(userId,{signal:recoveryScope.signal}),
+    'authenticated local entity snapshot recovery');
+  }finally{recoveryScope.clear();}
+  if(recovery&&recovery.pending===true){
+   if(recovery.ok!==true||!recovery.state||!recovery.featureState||!recovery.proof)
+    throw new Error('The authenticated account has a pending entity snapshot recovery that could not be verified. Its older snapshot will remain hidden.');
+   await assertActiveUser(userId);
+   const recoveredState=normalizeState(recovery.state);
+   const recoveredFeatures=window.NexusNormalizeFeatureState(recovery.featureState);
+   await applyWorkspaceSnapshot(recoveredState,recoveredFeatures,userId,parentSignal,{
+    deferProjectionToUpload:true,workspaceHydrationRecovery:recovery.proof
+   });
+   await flushDurableLocalWrites(parentSignal);
+   await assertActiveUser(userId);
+   let queueRebuilt=false;
+   try{if(queue&&typeof queue.getPending==='function')queue.getPending(localStorage,userId);}
+   catch(error){
+    if(!error||error.code!=='NEXUS_OFFLINE_QUEUE_TOO_LARGE')throw error;
+    rebuildOversizedOfflineQueue(queue,userId,snapshot(),
+     queue&&typeof queue.getStamp==='function'?queue.getStamp(localStorage,userId):null,
+     'recovered-entity-workspace');
+    queueRebuilt=true;
+   }
+   syncDiag('offline-account-entity-recovery',{state:recoveredState,featureState:recoveredFeatures},{
+    source:'verified-entity-generation',queueRebuilt,
+    ownerVerified:localStorage.getItem(OWNER_KEY)===userId
+   });
+   return currentOwner===userId?'active':'entity-recovery';
+  }
+  if(recovery&&recovery.ok!==true)
+   throw new Error('The authenticated account has an unresolved entity snapshot marker. Its cached snapshot will not be displayed.');
+ }
  if(currentOwner===userId){
   // The ordinary initialization path reads the outbox before this recovery hook.
   // When an older compact queue exceeds its decoder limit, rebuild it only from
@@ -1237,11 +1296,11 @@ async function recoverCachedWorkspaceForOfflineAccount(userId,parentSignal){
  // The durable projection is keyed by account and cannot be used for another user.
  if(!payload){
   try{
-   const durable=window.NexusStorage;
-   if(durable&&typeof durable.isEnabled==='function'&&durable.isEnabled()&&typeof durable.getWorkspace==='function'){
+   if(accountStorage&&typeof accountStorage.isEnabled==='function'&&accountStorage.isEnabled()&&
+      typeof accountStorage.getWorkspace==='function'){
     const durableReadScope=createSyncAbortScope(parentSignal,30000);
     let cached;
-    try{cached=await durableReadScope.race(durable.getWorkspace(userId),'local account workspace read');}
+    try{cached=await durableReadScope.race(accountStorage.getWorkspace(userId),'local account workspace read');}
     finally{durableReadScope.clear();}
     if(cached&&cached.ownerId===userId&&cached.state&&cached.featureState){
      payload={state:cached.state,featureState:cached.featureState};source='indexeddb';
