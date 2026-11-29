@@ -375,4 +375,20 @@ for(const stage of [
  assert.equal(sanitizerSandbox.result.stage,stage,
   'the safe event allowlist must accept '+stage);
 }
+const operationAcknowledgementEvent={
+ at:'2026-11-29T07:09:00.000Z',stage:'workspace-operations-acknowledged',mode:'delta',
+ acknowledgedCount:4,throughSequence:19,serverRevision:42,
+ ownerId:'PRIVATE_OWNER',operationId:'PRIVATE_OPERATION',requestHash:'PRIVATE_HASH',email:'PRIVATE_EMAIL'
+};
+vm.runInContext('result=sanitizeSyncDiagEvent('+JSON.stringify(operationAcknowledgementEvent)+')',sanitizerSandbox,
+ {filename:'sync-diagnostic-workspace-operation-acknowledgement-test.js'});
+const safeOperationAcknowledgement=JSON.parse(JSON.stringify(sanitizerSandbox.result));
+assert.deepEqual(safeOperationAcknowledgement,{
+ at:operationAcknowledgementEvent.at,stage:'workspace-operations-acknowledged',mode:'delta',
+ acknowledgedCount:4,throughSequence:19,serverRevision:42
+},'operation acknowledgement diagnostics must expose only bounded counters and a safe delivery mode');
+for(const forbidden of ['PRIVATE','ownerId','operationId','requestHash','email'])
+ assert.equal(JSON.stringify(safeOperationAcknowledgement).includes(forbidden),false,
+  'workspace operation acknowledgement diagnostics must exclude '+forbidden);
+
 console.log('Phase 3.5 diagnostics tests passed: bounded metrics, last-known cursor, recovery journal/outbox/cleanup data, strict event allowlist, legacy export sanitization and privacy exclusions.');
