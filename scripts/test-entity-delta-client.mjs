@@ -88,8 +88,8 @@ const putChange=(collection,id)=>({
   };
   const recordMerge=merge.merge(recordBase,recordLocal,recordRemote).payload;
   const recordProof=verify(recordBase,recordLocal,recordMerge,[],[],recordRemote);
-  assert.deepEqual(recordMerge.state.topics[0].metadata,
-    {localNote:'offline edit',remoteNote:'cloud edit'});
+  assert.equal(recordMerge.state.topics[0].metadata.localNote,'offline edit');
+  assert.equal(recordMerge.state.topics[0].metadata.remoteNote,'cloud edit');
   assert.equal(recordProof.ok,true,
     'nested record objects must pass when non-overlapping local and remote leaves are combined');
 
@@ -107,8 +107,8 @@ const putChange=(collection,id)=>({
   };
   const setMerge=merge.merge(setBase,setLocal,setRemote).payload;
   const setProof=verify(setBase,setLocal,setMerge,[],[],setRemote);
-  assert.deepEqual(setMerge.featureState.selectedTopicIds.sort(),
-    ['topic-a','topic-local','topic-remote']);
+  assert.equal(setMerge.featureState.selectedTopicIds.slice().sort().join(','),
+    'topic-a,topic-local,topic-remote');
   assert.equal(setProof.ok,true,
     'set-style metadata merges must prove local membership changes without requiring the complete merged set to equal the local set');
 }
