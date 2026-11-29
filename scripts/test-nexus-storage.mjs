@@ -3571,7 +3571,8 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     // Read the persisted manifest directly: a deliberately blocked replacement
     // must not expose a stale projection through readWorkspaceEntities(), but its
     // operation envelope must still be bound to the last committed owner generation.
-    const manifest=migrationMeta.get('workspace-entities:'+encodeURIComponent(ownerD));
+    const manifest=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta')
+      .get('workspace-entities:'+encodeURIComponent(ownerD));
     assert.ok(manifest&&manifest.ownerId===ownerD&&typeof manifest.activeGeneration==='string'&&manifest.activeGeneration,
       label+' must retain the owner-bound durable projection manifest');
     const rawOperations=Array.from(getReloadedOutboxRows().values())
