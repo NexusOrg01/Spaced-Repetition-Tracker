@@ -124,7 +124,7 @@ const SYNC_DIAG_STAGES=new Set([
  'initialize-error','initialize-finished','initialize-local-fallback','initialize-settled','initialize-start','initialize-status-watchdog','initialize-sync-deadline','initialize-stale-status-recovered','sync-verification-watchdog',
  'account-handoff-checkpoint-failed','account-handoff-outgoing-checkpoint','online-account-workspace-restored','local-save-queue-error',
  'local-save-queued','local-storage-flush','offline-account-base-unavailable','offline-account-pending-unavailable',
- 'offline-account-queue-rebuilt','offline-account-recovery-error','offline-account-workspace-restored',
+ 'offline-account-queue-rebuilt','offline-account-recovery-error','offline-account-entity-recovery','offline-account-workspace-restored',
  'offline-account-workspace-unavailable','offline-queue-rebuilt-after-size-limit','snapshot-recovery-complete',
  'snapshot-recovery-progress','snapshot-recovery-start','pending-snapshot-remote-readback','pending-snapshot-acknowledged','sync-retry-scheduled','upload-error','upload-payload-selected','upload-skipped-cloud-already-matches',
  'upload-start','upload-verification-readback','workspace-comparison-failed','workspace-comparison-slow','workspace-comparison-reuse','workspace-merge-commit-complete','workspace-merge-commit-error',
