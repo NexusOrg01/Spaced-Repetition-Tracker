@@ -2868,7 +2868,8 @@ try {
           'remoteReadbackVerified','remoteSnapshotPresent','remoteUpdatedAtMatchesState',
           'remotePayloadShapeValid','remotePayloadDeltaMarkerMatches','remoteManifestDeltaMarkerMatches',
           'manifestDeltaMarker','payloadDeltaMarkerBeforeRestore','payloadDeltaMarkerAfterRestore',
-          'deltaMarkerRestored','projectionRebuildAttempted','projectionRebuildOk','projectionRevisionMatches']) {
+          'deltaMarkerRestored','projectionRebuildAttempted','projectionRebuildOk','projectionRevisionMatches',
+          'projectionPruneScheduled']) {
           if (typeof event[key] === 'boolean') row[key] = event[key];
         }
         for (const key of ['recoveryStep','progressPhase','failureReason','recoveryReason','syncMode',
