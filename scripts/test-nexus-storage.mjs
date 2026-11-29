@@ -3655,33 +3655,33 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   ],false);
   await assertSavePath('topic edit',topicEdit,topicEditState,pathFeatures,['topics:topic-D:put'],false);
 
-  const hubFeatures=clone(pathFeatures);
-  const hubPaper={id:'paper-D1',name:'Study Hub durable paper',subjectId:'subject-topic-D',kind:'practice',
+  const savePathHubFeatures=clone(pathFeatures);
+  const savePathHubPaper={id:'paper-D1',name:'Study Hub durable paper',subjectId:'subject-topic-D',kind:'practice',
     date:'2026-11-29',score:80,maxScore:100,duration:45,errorCount:2,weakAreas:'valuation',notes:'Atomic Study Hub save'};
-  hubFeatures.papers.push(hubPaper);
-  const hubSave=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,topicEditState,hubFeatures,[
-    {collection:'papers',id:'paper-D1',operation:'put',position:0,value:hubPaper}
+  savePathHubFeatures.papers.push(savePathHubPaper);
+  const savePathHubSave=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,topicEditState,savePathHubFeatures,[
+    {collection:'papers',id:'paper-D1',operation:'put',position:0,value:savePathHubPaper}
   ],false);
-  await assertSavePath('Study Hub paper',hubSave,topicEditState,hubFeatures,['papers:paper-D1:put'],false);
+  await assertSavePath('Study Hub paper',savePathHubSave,topicEditState,savePathHubFeatures,['papers:paper-D1:put'],false);
 
   const csvImportedState=clone(topicEditState);
   csvImportedState.topics.push({id:'topic-D-csv',subjectId:'subject-topic-D',name:'CSV imported topic',notes:'Imported row',
     custom:true,createdAt:'2026-11-29',lastReviewed:'',lastRating:null,dueDate:'',intervalDays:0,reviewCount:0,
     streak:0,lapses:0,archived:false});
-  const csvImport=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,csvImportedState,hubFeatures,null,true);
-  await assertSavePath('CSV import replacement',csvImport,csvImportedState,hubFeatures,null,true);
+  const csvImport=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,csvImportedState,savePathHubFeatures,null,true);
+  await assertSavePath('CSV import replacement',csvImport,csvImportedState,savePathHubFeatures,null,true);
 
   const jsonRestoredState=clone(csvImportedState);
   jsonRestoredState.topics[0].name='JSON restored topic';
-  const jsonRestoredFeatures=clone(hubFeatures);
+  const jsonRestoredFeatures=clone(savePathHubFeatures);
   jsonRestoredFeatures.journal.push({id:'journal-D-restore',title:'Restored journal',date:'2026-11-29',content:'Backup restore'});
   const jsonRestore=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,jsonRestoredState,jsonRestoredFeatures,null,true,
     {archivePending:true,reason:'manual-restore-replace'});
   await assertSavePath('JSON backup restore',jsonRestore,jsonRestoredState,jsonRestoredFeatures,null,true);
 
   const undoState=clone(csvImportedState);
-  const undoSave=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,undoState,hubFeatures,null,true);
-  await assertSavePath('Undo replacement',undoSave,undoState,hubFeatures,null,true);
+  const undoSave=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerD,undoState,savePathHubFeatures,null,true);
+  await assertSavePath('Undo replacement',undoSave,undoState,savePathHubFeatures,null,true);
 
   const resetState=makeState('topic-D-reset','Reset placeholder');
   resetState.topics=[];resetState.history=[];resetState.exams=[];
