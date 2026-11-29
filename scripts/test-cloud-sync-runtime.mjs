@@ -566,8 +566,9 @@ function makeRetrySandbox(ownerId, ready = true) {
     localStorage: { getItem: key => key === 'nexus.cloud.last-user-id' ? ownerId : null },
     navigator: { onLine: true }, window: { NexusCloudSyncRecovery: recovery },
     isUnsafeCloudOrigin: () => false, el: id => id === 'cloudStatus' ? { textContent: 'Sync delayed - local data ready' } : null,
-    uploadCalls: 0, connectCalls: 0, retryCallback: null,
+    uploadCalls: 0, connectCalls: 0, idleScheduleCalls: 0, retryCallback: null,
     syncDiag() {}, diagnosticWorkspace() { return {}; },
+    schedule() { sandbox.idleScheduleCalls++; },
     upload() { sandbox.uploadCalls++; }, connect() { sandbox.connectCalls++; },
     setTimeout(callback) { sandbox.retryCallback = callback; return 7; }, clearTimeout() {}
   };
@@ -582,8 +583,10 @@ ownerVerifiedRetry.runScheduleRetry();
 assert.equal(typeof ownerVerifiedRetry.retryCallback, 'function',
   'a delayed local-ready account must schedule its normal bounded retry');
 ownerVerifiedRetry.retryCallback();
-assert.equal(ownerVerifiedRetry.uploadCalls, 1,
-  'a local-ready retry must resume the authenticated account sync coordinator');
+assert.equal(ownerVerifiedRetry.uploadCalls, 0,
+  'a local-ready retry must not bypass the idle-time background scheduler');
+assert.equal(ownerVerifiedRetry.idleScheduleCalls, 1,
+  'a local-ready retry must hand off to the existing idle-time sync coordinator');
 assert.equal(ownerVerifiedRetry.connectCalls, 0,
   'a local-ready retry must not rerun account initialization or show the workspace-loading handoff');
 const wrongOwnerRetry = makeRetrySandbox('account-B');
