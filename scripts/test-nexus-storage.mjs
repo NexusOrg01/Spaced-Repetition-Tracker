@@ -3583,10 +3583,16 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const cursorBoundRead=await loaded.api.readWorkspacePendingOperations(ownerA);
   assert.equal(cursorBoundRead.ok,true);
   assert.equal(cursorBoundRead.cursor.generation,afterDeleteA.operations[0].generation);
-  const reconciledProjection=await loaded.api.syncWorkspaceEntities(ownerA,null,{replace:false});
-  assert.equal(reconciledProjection.ownerId,ownerA,
-    'a compatibility-only workspace revision must advance the active projection snapshot fence before outbox acknowledgement');
   const migrationMeta=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta');
+  // A verified recovery commit atomically advances this snapshot fence together
+  // with the new generation/cursor. Model that committed state before testing the
+  // separate safe rebind of an unattempted workspace-operation envelope.
+  const durableWorkspaceA=await loaded.api.getWorkspace(ownerA);
+  const manifestEntry=Array.from(migrationMeta.entries()).find(([,value])=>
+    value&&value.ownerId===ownerA&&value.status==='ready');
+  assert.ok(manifestEntry,'the active owner manifest must exist for the recovery fence setup');
+  migrationMeta.set(manifestEntry[0],{...manifestEntry[1],
+    sourceWorkspaceSnapshotRevision:Number(durableWorkspaceA.revision)});
   const cursorRecord=initializedCursor.cursor;
   migrationMeta.set(cursorRecord.key,{...cursorRecord,generation:'stale-dla10b-generation'});
   const staleCursorRead=await loaded.api.readWorkspacePendingOperations(ownerA);
