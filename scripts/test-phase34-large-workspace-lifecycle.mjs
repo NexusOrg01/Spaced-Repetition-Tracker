@@ -926,6 +926,40 @@ try {
     return !!status && !/^Connecting/i.test(status.textContent.trim());
   }, null, { timeout: 30000 });
 
+  // Capture a redacted failure category from the exact chunked Delta publisher.
+  // This wrapper runs only inside the disposable localhost Chromium test; it
+  // never logs a payload, token, email address, or owner identifier.
+  const deltaPublisherInstrumentation = await page.evaluate(() => {
+    const storage = window.NexusCloudChunkStorage;
+    if (!storage || typeof storage.writeDeltaSnapshot !== 'function') return false;
+    const original = storage.writeDeltaSnapshot;
+    storage.writeDeltaSnapshot = async function(...args) {
+      try {
+        return await original.apply(this, args);
+      } catch (error) {
+        const rawMessage = String(error && error.message || error || '');
+        const message = rawMessage
+          .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/gi, '[redacted-email]')
+          .replace(/\\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\\b/gi, '[redacted-id]')
+          .replace(/Bearer\\s+[^\\s]+/gi, 'Bearer [redacted]')
+          .slice(0, 200);
+        console.error('DLA09_DELTA_SNAPSHOT_PUBLISH_ERROR=' + JSON.stringify({
+          name: String(error && error.name || 'Error').slice(0, 48),
+          code: String(error && error.code || '').slice(0, 64),
+          status: Number.isSafeInteger(Number(error && error.status))
+            ? Number(error.status) : null,
+          statusCode: Number.isSafeInteger(Number(error && error.statusCode))
+            ? Number(error.statusCode) : null,
+          message
+        }));
+        throw error;
+      }
+    };
+    return true;
+  });
+  assert.equal(deltaPublisherInstrumentation, true,
+    'the local test must instrument the chunked Delta snapshot publisher');
+
   await page.evaluate(({ api, anon }) => {
     window.__nexusDla08AuthClient = window.supabase.createClient(api, anon, {
       auth: {
