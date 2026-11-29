@@ -3583,6 +3583,9 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const cursorBoundRead=await loaded.api.readWorkspacePendingOperations(ownerA);
   assert.equal(cursorBoundRead.ok,true);
   assert.equal(cursorBoundRead.cursor.generation,afterDeleteA.operations[0].generation);
+  const reconciledProjection=await loaded.api.syncWorkspaceEntities(ownerA,null,{replace:false});
+  assert.equal(reconciledProjection.ownerId,ownerA,
+    'a compatibility-only workspace revision must advance the active projection snapshot fence before outbox acknowledgement');
   const migrationMeta=idb.databases.get('nexus-workspace-v1').stores.get('migrationMeta');
   const cursorRecord=initializedCursor.cursor;
   migrationMeta.set(cursorRecord.key,{...cursorRecord,generation:'stale-dla10b-generation'});
