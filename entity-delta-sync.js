@@ -341,22 +341,27 @@
       changeCount:totalChanges,bytes:totalBytes,cooperative:true};
   }
 
-  function verifyPendingLocalChangesPreserved(basePayload,localPayload,candidatePayload,groups,conflicts){
+  function verifyPendingLocalChangesPreserved(basePayload,localPayload,candidatePayload,groups,conflicts,remotePayload){
     if(!isRecord(basePayload)||!isRecord(basePayload.state)||!isRecord(basePayload.featureState)||
        !isRecord(localPayload)||!isRecord(localPayload.state)||!isRecord(localPayload.featureState)||
        !isRecord(candidatePayload)||!isRecord(candidatePayload.state)||!isRecord(candidatePayload.featureState)){
       return {ok:false,changeCount:0};
     }
+    const remoteSide=isRecord(remotePayload)&&isRecord(remotePayload.state)&&isRecord(remotePayload.featureState)
+      ?remotePayload:candidatePayload;
     const owns=(value,key)=>Object.prototype.hasOwnProperty.call(value,key);
     const sameValue=(left,right)=>stableJson(left)===stableJson(right);
+    const mergeHelpers=root&&root.NexusWorkspaceSyncMerge;
+    const defaultResolution=mergeHelpers&&typeof mergeHelpers.missingBaselineDefaultResolution==='function'
+      ?mergeHelpers.missingBaselineDefaultResolution:null;
     const remoteEditConflict=suffix=>Array.isArray(conflicts)&&conflicts.some(conflict=>
       conflict&&conflict.resolution==='remote-edit'&&conflict.localPresent===false&&
       typeof conflict.path==='string'&&(conflict.path===suffix||conflict.path.endsWith(suffix)||conflict.path.startsWith(suffix+'.')));
-    const mapCache={base:new Map(),local:new Map(),candidate:new Map()};
+    const mapCache={base:new Map(),local:new Map(),candidate:new Map(),remote:new Map()};
     const rowsById=(which,payload,rootName,collection)=>{
-      const cache=mapCache[which],key=rootName+'\u0000'+collection;
+      const cache=mapCache[which],key=rootName+'\\u0000'+collection;
       if(!cache.has(key)){
-        const root=payload[rootName],rows=root&&Array.isArray(root[collection])?root[collection]:[];
+        const rootValue=payload[rootName],rows=rootValue&&Array.isArray(rootValue[collection])?rootValue[collection]:[];
         cache.set(key,new Map(rows.filter(isRecord).map(row=>[String(row.id),row])));
       }
       return cache.get(key);
@@ -383,7 +388,7 @@
                    (!isRecord(change.value)||String(change.value.id)!==change.id)){
             return {ok:false,changeCount:0};
           }
-          touched.set(change.collection+'\u0000'+change.id,change);
+          touched.set(change.collection+'\\u0000'+change.id,change);
         }
       }
     }else{
@@ -396,7 +401,7 @@
           // be treated as local puts: a verified remote tombstone may legitimately
           // remove one while a compatibility shadow is being cleared.
           if(baseRow&&localRow&&sameValue(baseRow,localRow))continue;
-          touched.set(collection+'\u0000'+id,{collection,id,operation:localRow?'put':'delete'});
+          touched.set(collection+'\\u0000'+id,{collection,id,operation:localRow?'put':'delete'});
         }
       }
       for(const collection of FEATURE_RECORD_COLLECTIONS){
@@ -405,7 +410,7 @@
         for(const id of new Set([...baseRows.keys(),...localRows.keys()])){
           const baseRow=baseRows.get(id)||null,localRow=localRows.get(id)||null;
           if(baseRow&&localRow&&sameValue(baseRow,localRow))continue;
-          touched.set(collection+'\u0000'+id,{collection,id,operation:localRow?'put':'delete'});
+          touched.set(collection+'\\u0000'+id,{collection,id,operation:localRow?'put':'delete'});
         }
       }
       const metadataChanged=(baseRoot,localRoot,excluded)=>{
@@ -418,19 +423,70 @@
         return false;
       };
       if(metadataChanged(basePayload.state,localPayload.state,TRACKER_RECORD_COLLECTIONS))
-        touched.set('trackerMeta\u0000tracker',{collection:'trackerMeta',id:'tracker',operation:'put'});
+        touched.set('trackerMeta\\u0000tracker',{collection:'trackerMeta',id:'tracker',operation:'put'});
       if(metadataChanged(basePayload.featureState,localPayload.featureState,FEATURE_RECORD_COLLECTIONS))
-        touched.set('featureMeta\u0000features',{collection:'featureMeta',id:'features',operation:'put'});
+        touched.set('featureMeta\\u0000features',{collection:'featureMeta',id:'features',operation:'put'});
     }
-    const verifyField=(baseObject,localObject,candidateObject,field,pathSuffix)=>{
-      const baseHas=owns(baseObject,field),localHas=owns(localObject,field),
-        candidateHas=owns(candidateObject,field);
+    const isSetPath=path=>path==='state.settings.installedCurricula'||
+      path==='state.settings.curriculumTombstones'||
+      path==='featureState.selectedTopicIds'||
+      path.startsWith('featureState.taskChecks.');
+    const verifyValue=(baseValue,baseHas,localValue,localHas,candidateValue,candidateHas,
+      remoteValue,remoteHas,path)=>{
       const changed=baseHas!==localHas||
-        (baseHas&&localHas&&!sameValue(baseObject[field],localObject[field]));
+        (baseHas&&localHas&&!sameValue(baseValue,localValue));
       if(!changed)return {ok:true,changed:false};
       const candidateMatches=candidateHas===localHas&&
-        (!localHas||sameValue(localObject[field],candidateObject[field]));
-      return {ok:candidateMatches||remoteEditConflict(pathSuffix),changed:true};
+        (!localHas||sameValue(localValue,candidateValue));
+      if(candidateMatches)return {ok:true,changed:true};
+      const defaultResolutionValue=defaultResolution
+        ?defaultResolution(path,baseHas,localHas,localValue,remoteHas,remoteValue):null;
+      const candidateMatchesRemote=candidateHas===remoteHas&&
+        (!remoteHas||sameValue(remoteValue,candidateValue));
+      if(defaultResolutionValue==='remote'&&candidateMatchesRemote)return {ok:true,changed:false};
+      // Three-way merge recursively combines object leaves. Compare the actual
+      // locally changed leaves rather than rejecting a valid merged object merely
+      // because it also contains an independent remote edit.
+      if(localHas&&candidateHas&&isRecord(localValue)&&isRecord(candidateValue)&&
+         (!baseHas||isRecord(baseValue))&&(!remoteHas||isRecord(remoteValue))){
+        const baseObject=baseHas?baseValue:{},remoteObject=remoteHas?remoteValue:{};
+        const fields=new Set([...Object.keys(baseObject),...Object.keys(localValue),
+          ...Object.keys(candidateValue),...Object.keys(remoteObject)]);
+        let childChanged=false;
+        for(const field of fields){
+          const result=verifyValue(
+            baseObject[field],owns(baseObject,field),
+            localValue[field],owns(localValue,field),
+            candidateValue[field],owns(candidateValue,field),
+            remoteObject[field],owns(remoteObject,field),
+            path+'.'+field
+          );
+          if(!result.ok)return {ok:false,changed:true};
+          childChanged=childChanged||result.changed;
+        }
+        return {ok:true,changed:childChanged};
+      }
+      // The merge contract treats selected curricula/topic IDs and task checks
+      // as sets. A valid union can differ from the complete local array while
+      // still preserving every membership change made locally.
+      if(localHas&&candidateHas&&Array.isArray(localValue)&&Array.isArray(candidateValue)&&isSetPath(path)){
+        const baseSet=new Set((baseHas&&Array.isArray(baseValue)?baseValue:[]).map(String));
+        const localSet=new Set(localValue.map(String)),candidateSet=new Set(candidateValue.map(String));
+        let membershipChanged=false;
+        for(const value of new Set([...baseSet,...localSet])){
+          if(baseSet.has(value)===localSet.has(value))continue;
+          membershipChanged=true;
+          if(candidateSet.has(value)!==localSet.has(value))return {ok:false,changed:true};
+        }
+        return {ok:true,changed:membershipChanged};
+      }
+      return {ok:remoteEditConflict(path),changed:true};
+    };
+    const verifyField=(baseObject,localObject,candidateObject,remoteObject,field,pathSuffix)=>{
+      const baseHas=owns(baseObject,field),localHas=owns(localObject,field),
+        candidateHas=owns(candidateObject,field),remoteHas=owns(remoteObject,field);
+      return verifyValue(baseObject[field],baseHas,localObject[field],localHas,
+        candidateObject[field],candidateHas,remoteObject[field],remoteHas,pathSuffix);
     };
     let changeCount=0;
     for(const change of touched.values()){
@@ -439,8 +495,9 @@
         const rootName=collection==='trackerMeta'?'state':'featureState';
         const excluded=collection==='trackerMeta'?TRACKER_RECORD_COLLECTIONS:FEATURE_RECORD_COLLECTIONS;
         const baseRoot=basePayload[rootName],localRoot=localPayload[rootName],
-          candidateRoot=candidatePayload[rootName];
-        if(!isRecord(baseRoot)||!isRecord(localRoot)||!isRecord(candidateRoot))return {ok:false,changeCount};
+          candidateRoot=candidatePayload[rootName],remoteRoot=remoteSide[rootName];
+        if(!isRecord(baseRoot)||!isRecord(localRoot)||!isRecord(candidateRoot)||!isRecord(remoteRoot))
+          return {ok:false,changeCount};
         if(hasOutboxChanges){
           const expectedFields=metadataOutboxFields.get(collection);
           if(!expectedFields||!expectedFields.size)return {ok:false,changeCount};
@@ -455,7 +512,7 @@
         const fields=new Set([...Object.keys(baseRoot),...Object.keys(localRoot)]);
         for(const field of fields){
           if(excluded.has(field))continue;
-          const result=verifyField(baseRoot,localRoot,candidateRoot,field,rootName+'.'+field);
+          const result=verifyField(baseRoot,localRoot,candidateRoot,remoteRoot,field,rootName+'.'+field);
           if(!result.ok)return {ok:false,changeCount};
           entityChanged=entityChanged||result.changed;
         }
@@ -468,6 +525,7 @@
       const baseRow=rowsById('base',basePayload,rootName,collection).get(id)||null;
       const localRow=rowsById('local',localPayload,rootName,collection).get(id)||null;
       const candidateRow=rowsById('candidate',candidatePayload,rootName,collection).get(id)||null;
+      const remoteRow=rowsById('remote',remoteSide,rootName,collection).get(id)||null;
       const recordPath=collection+'['+id+']';
       if(change.operation==='delete'){
         if(localRow)return {ok:false,changeCount};
@@ -490,7 +548,7 @@
       let entityChanged=false;
       const fields=new Set([...Object.keys(baseRow||{}),...Object.keys(localRow)]);
       for(const field of fields){
-        const result=verifyField(baseRow||{},localRow,candidateRow,field,recordPath+'.'+field);
+        const result=verifyField(baseRow||{},localRow,candidateRow,remoteRow||{},field,recordPath+'.'+field);
         if(!result.ok)return {ok:false,changeCount};
         entityChanged=entityChanged||result.changed;
       }
@@ -1561,7 +1619,7 @@
         }
         const pendingLocalPreservation=(pendingBefore||outboxRecovery)
           ?verifyPendingLocalChangesPreserved(mergeBasePayload,mergeLocalPayload,prepared.payload,
-            outboxRecovery?outboxRecovery.state.outbox.groups:[],prepared.conflicts)
+            outboxRecovery?outboxRecovery.state.outbox.groups:[],prepared.conflicts,prepared.remotePayload)
           :{ok:true,changeCount:0};
         if(pendingBefore&&pendingOutboxGroups.length===0&&
            pendingLocalPreservation.changeCount===0&&
@@ -2736,5 +2794,6 @@
   }
 
   root.NexusEntityDeltaSync=Object.freeze({createClient,validateRemotePage,reconstructRemoteSnapshot,
-    reconstructRemoteSnapshotCooperatively,prepareSnapshotReconciliation,prepareSnapshotReconciliationFromBases});
+    reconstructRemoteSnapshotCooperatively,prepareSnapshotReconciliation,prepareSnapshotReconciliationFromBases,
+    verifyPendingLocalChangesPreserved});
 })(typeof window!=='undefined'?window:globalThis);
