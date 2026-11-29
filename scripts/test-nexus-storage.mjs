@@ -737,7 +737,7 @@ assert.equal(await loaded.api.acknowledgeWorkspaceEntityOutbox('entity-owner-a',
 
   const pruneQueryStart=idb.rangeQueries.length;
   const resumedMigration=await loaded.api.migrateWorkspaceEntities('entity-owner-a',expandedState,afterChanges.featureState,
-    {expectedRevision:loaded.api.getStatus().revision});
+    {expectedRevision:loaded.api.getStatus().revision,pruneDelayMs:0});
   assert.equal(resumedMigration.pruneScheduled,true,
     'publishing a replacement generation must schedule stale-generation cleanup outside the sync critical path');
   const resumedPrune=await loaded.api.waitForWorkspaceEntityPrune('entity-owner-a',resumedMigration.generation);
