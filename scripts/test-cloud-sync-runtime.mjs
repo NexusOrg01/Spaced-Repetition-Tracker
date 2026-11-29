@@ -1160,8 +1160,8 @@ assert.match(source,
   /else if\(options\.deferProjectionToUpload===true\)[\s\S]*?projection-deferred-to-upload/,
   'a deferred cloud-restore projection must be recorded explicitly in diagnostics');
 assert.match(source,
-  /async function applyRemote\([\s\S]*?await applyWorkspaceSnapshot\(payload\.state,payload\.featureState,ownerId,null,\{deferProjectionToUpload:true\}\)/,
-  'cloud restore must return after durable owner-bound application and hand projection work to upload');
+  /async function applyRemote\([\s\S]*?await applyWorkspaceSnapshot\(payload\.state,payload\.featureState,ownerId,null,\{[\s\S]*?deferProjectionToUpload:true[\s\S]*?clearPendingEntityHydration:true[\s\S]*?\}\)/,
+  'authenticated cloud restore must clear stale hydration markers atomically while deferring projection work to upload');
 assert.match(source,
   /if\(!gateOpen\)return \{skipped:true,reason:'staging_delta_gate_closed'\};[\s\S]*?storage\.waitForWorkspaceEntitySync\(ownerId\)[\s\S]*?storage\.syncWorkspaceEntities\(ownerId,null,\{replace:true\}\)/,
   'the upload coordinator must skip projection for snapshot-mode accounts and rebuild it before using an enabled Delta path');
