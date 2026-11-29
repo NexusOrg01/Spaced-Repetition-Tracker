@@ -45,6 +45,22 @@ assert.deepEqual(safeEvent,{
 const sanitizedJson=JSON.stringify(safeEvent);
 for(const forbidden of ['PRIVATE','person@example.com','operationId','errorMessage','errorCode','arbitraryNested','topicName','notes'])assert.equal(sanitizedJson.includes(forbidden),false,`sanitized event must exclude ${forbidden}`);
 assert.equal(safeEvent.errorCategory,'conflict','conflict classification remains available without raw server codes');
+
+const entityRecoveryEvent={
+ at:'2026-11-29T05:00:00.000Z',stage:'offline-account-entity-recovery',
+ workspace:{streamCount:2,subjectCount:4,topicCount:91,reviewHistoryCount:23,topicName:'PRIVATE TOPIC'},
+ ownerVerified:true,queueRebuilt:false,source:'verified-entity-generation',
+ ownerId:'PRIVATE OWNER',operationId:'PRIVATE OPERATION',workspacePayload:'PRIVATE DATA'
+};
+vm.runInContext('result=sanitizeSyncDiagEvent('+JSON.stringify(entityRecoveryEvent)+')',sanitizerSandbox,
+ {filename:'sync-diagnostic-entity-recovery-test.js'});
+const safeEntityRecoveryEvent=JSON.parse(JSON.stringify(sanitizerSandbox.result));
+assert.deepEqual(safeEntityRecoveryEvent,{
+ at:entityRecoveryEvent.at,stage:'offline-account-entity-recovery',
+ workspace:{streamCount:2,subjectCount:4,topicCount:91,reviewHistoryCount:23},
+ ownerVerified:true,queueRebuilt:false
+},'entity recovery diagnostics must retain aggregate counts and approved flags only');
+
 const projectionEvent={
  at:'2026-11-18T05:46:10.000Z',stage:'entity-projection-rebuild',
  projectionRebuildAttempted:true,projectionRebuildOk:true,
