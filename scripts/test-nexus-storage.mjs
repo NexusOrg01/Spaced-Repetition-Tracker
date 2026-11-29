@@ -3478,6 +3478,9 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.equal(crossAccountRead.ok,false,'an inactive account must not read another session’s workspace outbox');
   const aReturn=await loaded.api.readWorkspacePendingOperations(ownerA);
   assert.equal(aReturn.ok,true);
+  const aReturnWorkspace=await loaded.api.getWorkspace(ownerA);
+  assert.equal(aReturn.operations[0].storageRevision,aReturnWorkspace.revision,
+    'owner re-selection must rebind the unchanged pending operation to the newly committed workspace row');
   assert.deepEqual(aReturn.operations.map(item=>item.operationId),[retryOutbox.operations[0].operationId],
     'returning to A must recover A’s own durable operation without B data');
   const returnB=await switchOwner(loaded.api,localStorage,ownerB,bState,featuresB);
@@ -3555,8 +3558,8 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.equal(reloadedQueue.getPending(reloaded.context.window.localStorage,ownerA).operationId,
     retryOutbox.operations[0].operationId,'legacy snapshot compatibility must survive reload');
   const beforeOperationAcknowledgement=await reloaded.api.getWorkspace(ownerA);
-  assert.equal(Number(retryOutbox.operations[0].storageRevision),Number(beforeOperationAcknowledgement.revision),
-    'each durable workspace operation must be stamped with the committed IndexedDB workspace revision');
+  assert.equal(Number(afterReload.operations[0].storageRevision),Number(beforeOperationAcknowledgement.revision),
+    'the reloaded pending operation must be rebound to the exact current committed workspace revision');
   const refusedAcknowledgement=await reloaded.api.acknowledgeWorkspacePendingOperations(ownerA,{
     mode:'snapshot',workspaceRevision:beforeOperationAcknowledgement.workspaceRevision,
     storageRevision:beforeOperationAcknowledgement.revision,
