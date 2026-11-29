@@ -360,6 +360,7 @@ const statusRecoverySandbox = {
   initScope: { id: 'active-initialization' },
   activeInitializationScope: null,
   authSessionVerificationPending: false,
+  cloudVerificationStarted: false,
   ready: true,
   document: { documentElement: { dataset: {} } },
   statusNode: {
