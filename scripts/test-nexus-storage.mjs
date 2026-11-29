@@ -1665,7 +1665,12 @@ assert.equal((await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,1000
   },delay);
   const largePruneQueryStart=idb.rangeQueries.length;
   const migration=await large.api.migrateWorkspaceEntities('large-workspace-owner',largeState,largeFeatures,
-    {expectedRevision:large.api.getStatus().revision});
+    {expectedRevision:large.api.getStatus().revision,pruneDelayMs:0});
+  assert.equal(migration.pruneScheduled,true,
+    'large projection publication must defer inactive-generation cleanup from the sync critical path');
+  const largePruneResult=await large.api.waitForWorkspaceEntityPrune('large-workspace-owner',migration.generation);
+  assert.notEqual(largePruneResult.failed,true,
+    'first-time background cleanup must finish without touching the published generation');
   const largeActivePrefix='workspace-entity:large-workspace-owner:'+encodeURIComponent(migration.generation)+':';
   const largePruneQueries=idb.rangeQueries.slice(largePruneQueryStart).filter(query=>
     query.store==='workspaces'&&query.lower&&query.lower.startsWith('workspace-entity:large-workspace-owner:'));
