@@ -1831,11 +1831,12 @@
       !Number.isSafeInteger(projectionRevision)||projectionRevision>workspaceRevision||
       unresolved.some(row=>!Number.isSafeInteger(Number(row.workspaceRevision))||
         Number(row.workspaceRevision)>(Number.isSafeInteger(projectionRevision)?projectionRevision:-1));
-    const snapshotProjectionStale=projectionSnapshotRevision!==null&&
-      (!Number.isSafeInteger(projectionSnapshotRevision)||
-       !Number.isSafeInteger(Number(workspace.revision))||
-       projectionSnapshotRevision!==Number(workspace.revision));
-    if((projectionStale||snapshotProjectionStale)&&!allowSnapshotRead){
+    // Compatibility-only snapshot changes can advance the durable workspace
+    // revision without changing entity records. Keep the outbox readable in that
+    // interval; waitForWorkspaceEntitySync fences Delta delivery until the
+    // manifest's sourceWorkspaceSnapshotRevision catches up, and acknowledgement
+    // rechecks the exact storage revision atomically.
+    if(projectionStale&&!allowSnapshotRead){
       return failRead('workspace_outbox_projection_stale');
     }
     if(allowSnapshotRead&&(!Number.isSafeInteger(workspaceRevision)||
