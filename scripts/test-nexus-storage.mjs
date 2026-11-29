@@ -3557,6 +3557,8 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const c1Key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c1.result.operation.operationId;
   const c1Envelope=clone(getReloadedOutboxRows().get(c1Key));
   assert.ok(c1Envelope,'the first bounded-queue operation must be durable');
+  getReloadedOutboxRows().set(c1Envelope.key,{...c1Envelope,deliveryState:'in_flight',attemptCount:1});
+  idb.sortedKeys.delete(getReloadedOutboxRows());
   const c2State=clone(c1State);c2State.topics[0].name='C2';
   const c2=await commitAndSync(reloaded.api,reloadedQueue,reloadedStorage,ownerC,c2State,featuresC,[
     {collection:'topics',id:'topic-C',operation:'put',position:0,value:c2State.topics[0]}
@@ -3564,9 +3566,9 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const c2Key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+c2.result.operation.operationId;
   const c2Envelope=clone(getReloadedOutboxRows().get(c2Key));
   assert.ok(c2Envelope,'the second bounded-queue operation must be durable');
-  getReloadedOutboxRows().set(c1Envelope.key,{...c1Envelope,deliveryState:'pending',attemptCount:0});
-  getReloadedOutboxRows().set(c2Envelope.key,{...c2Envelope,deliveryState:'in_flight',attemptCount:1,
-    dependsOn:[c1.result.operation.operationId]});
+  assert.deepEqual(c2Envelope.dependsOn,[c1.result.operation.operationId],
+    'a new operation must depend on the earlier attempted operation rather than superseding it');
+  getReloadedOutboxRows().set(c2Envelope.key,{...c2Envelope,deliveryState:'in_flight',attemptCount:1});
   idb.sortedKeys.delete(getReloadedOutboxRows());
   let previousState=c2State;
   const commitCWithoutProjectionSync=async state=>{
