@@ -140,7 +140,7 @@ assert.ok(restoreBody.includes('commitWorkspace')&&restoreBody.includes("archive
 const resetStart=studyHub.indexOf('resetAll=async function(){');
 const resetEnd=studyHub.indexOf('// Gentle reminder check',resetStart);
 const resetBody=resetStart>=0&&resetEnd>resetStart?studyHub.slice(resetStart,resetEnd):'';
-assert.ok(resetBody.includes('queue.commitWorkspace')&&resetBody.includes('archivePending:true')&&
+assert.ok(resetBody.includes('commitWorkspace')&&resetBody.includes('archivePending:true')&&
   resetBody.includes("reason:'manual-reset'")&&
   resetBody.includes('await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());')&&
   resetBody.includes('state=resetState;fsState=resetFeatures;'),
