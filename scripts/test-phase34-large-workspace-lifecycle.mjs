@@ -2788,9 +2788,23 @@ try {
   console.log('DLA-08E_APP_LEVEL_TIMING=' + JSON.stringify(appLevelTimingEvidence));
   check('DLA-08E real Nexus Web app renders the returning 26.9 MB owner-verified workspace within 30 seconds',
     cachedRevealWallMs <= 30000 && cachedRevealDurationMs <= 30000);
+  // The diagnostics buffer is bounded. On a slow but successful recovery,
+  // the initial-sync-verification event can be rotated out after the explicit
+  // recovery + Delta verification events have been recorded. Use the same
+  // terminal proof alternatives as the wait above; never accept the delayed
+  // path on UI status alone.
+  const returnRecoveryVerified =
+    returnCursorMismatchRecoveryComplete?.ok === true &&
+    returnCursorMismatchRecoveryVerification?.ok === true &&
+    returnDeltaSyncVerified?.ok === true &&
+    returnDeltaSyncVerified.skipped !== true;
+  const returnTerminalVerified =
+    (verifiedWithinDeadline && returnVerificationAny?.ok === true) ||
+    (delayedWithinDeadline && returnRecoveryVerified);
+  appLevelTimingEvidence.returnRecoveryVerified = returnRecoveryVerified;
+  appLevelTimingEvidence.returnTerminalVerified = returnTerminalVerified;
   check('DLA-09E A→B→A either verifies within 60 seconds or exposes a truthful delayed state and then recovers',
-    (verifiedWithinDeadline || delayedWithinDeadline) &&
-    returnVerificationAny?.ok === true &&
+    returnTerminalVerified &&
     returnStatusText === 'Synced' &&
     !accountAPendingAfterReturn);
 } catch (error) {
