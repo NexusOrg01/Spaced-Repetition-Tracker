@@ -428,6 +428,7 @@ statusRecoverySandbox.setCloudStatus('Loading account…');
 assert.equal(statusRecoverySandbox.document.documentElement.dataset.workspacePhase, 'local-owner',
   'an authenticated but not-yet-local-ready account must publish the local-owner phase');
 statusRecoverySandbox.ready = true;
+statusRecoverySandbox.cloudVerificationStarted = true;
 statusRecoverySandbox.setCloudStatus('Syncing…');
 assert.equal(statusRecoverySandbox.document.documentElement.dataset.workspacePhase, 'cloud-verification',
   'a locally ready workspace must remain in the cloud-verification phase until remote proof');
