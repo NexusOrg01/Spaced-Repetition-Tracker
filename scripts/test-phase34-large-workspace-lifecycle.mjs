@@ -1795,11 +1795,78 @@ try {
     'nexus_publish_entity_snapshot'
   ].includes(initialARecoveryBoundaryRpc),
   'the held Account A boundary must be a recognized remote-state, operation-read, or snapshot-publication RPC');
+  const uncachedBState = await page.evaluate(ownerId => ({
+    pending: window.NexusOfflineSyncQueue.getPending(localStorage, ownerId),
+    base: window.NexusOfflineSyncQueue.getBase(localStorage, ownerId)
+  }), ownerB);
+  assert.equal(uncachedBState.pending, null,
+    'the incoming Account B must begin without an owner-scoped pending snapshot');
+  assert.equal(uncachedBState.base, null,
+    'the incoming Account B must begin without a verified local base');
+  await page.evaluate(() => {
+    const root = document.documentElement;
+    const app = document.querySelector('.app');
+    const views = app ? Array.from(app.querySelectorAll('.view')) : [];
+    const lock = document.getElementById('workspaceIsolationLock');
+    const account = document.getElementById('cloudAccount');
+    const nav = document.querySelector('nav.tabs');
+    const samples = [];
+    const capture = () => {
+      let appVisibility = '';
+      try { appVisibility = app ? getComputedStyle(app).visibility : 'missing'; } catch (_) {}
+      samples.push({
+        auth: root.dataset.workspaceAuth || '',
+        phase: root.dataset.workspacePhase || '',
+        owner: localStorage.getItem('nexus.cloud.last-user-id') || '',
+        account: String(account?.textContent || '').trim(),
+        appInert: !!app?.inert,
+        appVisibility,
+        navVisible: !!nav && getComputedStyle(nav).display !== 'none',
+        viewsHidden: views.length > 0 && views.every(view =>
+          view.inert && getComputedStyle(view).display === 'none'),
+        viewsUnlocked: views.length > 0 && views.every(view => !view.inert),
+        activeViewVisible: views.some(view =>
+          view.classList.contains('active') && getComputedStyle(view).display !== 'none'),
+        lockHidden: !!lock?.hidden
+      });
+    };
+    capture();
+    const observer = new MutationObserver(capture);
+    observer.observe(root, { attributes: true, attributeFilter: ['data-workspace-auth', 'data-workspace-phase'] });
+    if (account) observer.observe(account, { attributes: true, childList: true, characterData: true, subtree: true });
+    window.__dla10dHandoffWatch = { samples, observer };
+  });
   const signedInB = await signInAppTestAccount(appEmailB, appPasswordB);
   assert.equal(signedInB.userId, ownerB);
   const accountBStartedAt = Date.now();
   await waitForAccountAndStatus(appEmailB, ownerB, 'Synced', 90000);
   const accountBReadyMs = Date.now() - accountBStartedAt;
+  const handoffSamples = await page.evaluate(() => {
+    const watch = window.__dla10dHandoffWatch;
+    if (!watch) return [];
+    watch.observer.disconnect();
+    return watch.samples || [];
+  });
+  const pendingHandoffIndex = handoffSamples.findIndex(sample => sample.auth === 'pending');
+  assert.ok(pendingHandoffIndex >= 0,
+    'A-to-B rotation must synchronously expose a pending owner-resolution phase');
+  const handoffTransition = handoffSamples.slice(pendingHandoffIndex);
+  const pendingShellSamples = handoffTransition.filter(sample => sample.auth === 'pending');
+  assert.ok(pendingShellSamples.some(sample => sample.appVisibility === 'visible' &&
+    !sample.appInert && sample.navVisible && sample.viewsHidden && !sample.lockHidden),
+    'an uncached account must retain a navigable shell while all previous-owner views are hidden and inert');
+  const readyHandoffSamples = handoffTransition.filter(sample => sample.auth === 'ready');
+  assert.ok(readyHandoffSamples.length > 0,
+    'the incoming account must eventually reach local-ready');
+  assert.ok(readyHandoffSamples.every(sample => sample.owner === ownerB &&
+    sample.account === appEmailB && sample.viewsUnlocked && sample.activeViewVisible && sample.lockHidden),
+    'owner-bound views may be revealed only after Account B owns the local workspace; no Account A flash is allowed');
+  console.log('DLA10D_UNCACHED_ACCOUNT_SHELL_HANDOFF=' + JSON.stringify({
+    uncachedBState,
+    pendingShellSamples: pendingShellSamples.length,
+    readyHandoffSamples: readyHandoffSamples.length,
+    lastSample: handoffSamples.at(-1) || null
+  }));
   // Keep A's original recovery boundary held until B has independently reached
   // Synced. Releasing it now detects a stale completion that would otherwise
   // acknowledge or overwrite A's queue after its session epoch has been revoked.
@@ -2159,6 +2226,113 @@ try {
       navigationDuringSyncEvidence.statusWhileReadHeld !== 'Synced' &&
       navigationDuringSyncEvidence.topicCards > 0);
     console.log('DLA-09E_NAVIGATION_DURING_SYNC=' + JSON.stringify(navigationDuringSyncEvidence));
+
+    const heldEditNotes = 'DLA10D held remote edit ' + Date.now().toString(36);
+    const heldEditTopicId = String(recoveryFailureContext.editedTopicId);
+    await page.locator('button[data-view="topics"]').click();
+    await page.locator('button[data-action="edit-topic"][data-id="' + heldEditTopicId + '"]').click();
+    await page.locator('#topicNotesInput').fill(heldEditNotes);
+    await page.locator('#topicForm button[type="submit"]').click();
+    await page.waitForFunction(({ ownerId, topicId, notes }) => {
+      try {
+        const workspace = JSON.parse(localStorage.getItem('recall.study.tracker.v1') || '{}');
+        const topic = (workspace.topics || []).find(item => String(item.id) === topicId);
+        const pending = window.NexusOfflineSyncQueue.getPending(localStorage, ownerId);
+        const pendingTopic = pending?.payload?.state?.topics?.find(item => String(item.id) === topicId);
+        const saveStatus = String(document.querySelector('#saveStatus')?.textContent || '').trim();
+        return localStorage.getItem('nexus.cloud.last-user-id') === ownerId &&
+          topic?.notes === notes &&
+          pending?.ownerUserId === ownerId &&
+          pendingTopic?.notes === notes &&
+          saveStatus === 'Saved on this device';
+      } catch (_) { return false; }
+    }, { ownerId: ownerA, topicId: heldEditTopicId, notes: heldEditNotes }, { timeout: 30000 });
+    await page.waitForFunction(async ({ ownerId, topicId, notes }) => {
+      try {
+        const recovery = await window.NexusStorage.readWorkspaceEntityDeltaRecoveryState(ownerId);
+        return recovery?.ok === true && Array.isArray(recovery.outbox?.groups) &&
+          recovery.outbox.groups.some(group => Array.isArray(group.changes) &&
+            group.changes.some(change => change.collection === 'topics' &&
+              String(change.id) === topicId && change.operation === 'put' &&
+              change.value?.notes === notes));
+      } catch (_) { return false; }
+    }, { ownerId: ownerA, topicId: heldEditTopicId, notes: heldEditNotes }, { timeout: 30000 });
+    const heldEditEvidence = await page.evaluate(async ({ ownerId, topicId, notes }) => {
+      const workspace = JSON.parse(localStorage.getItem('recall.study.tracker.v1') || '{}');
+      const topic = (workspace.topics || []).find(item => String(item.id) === topicId);
+      const pending = window.NexusOfflineSyncQueue.getPending(localStorage, ownerId);
+      const recovery = await window.NexusStorage.readWorkspaceEntityDeltaRecoveryState(ownerId);
+      const prefix = 'workspace-operation-outbox:' + encodeURIComponent(ownerId) + ':';
+      const database = await new Promise((resolve, reject) => {
+        const request = indexedDB.open('nexus-workspace-v1');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error || new Error('Unable to inspect the DLA-10B workspace-operation envelope.'));
+        request.onblocked = () => reject(new Error('IndexedDB is blocked during the DLA-10B workspace-operation envelope check.'));
+      });
+      try {
+        const envelopes = await new Promise((resolve, reject) => {
+          const transaction = database.transaction(['outbox'], 'readonly');
+          const request = transaction.objectStore('outbox').getAll(
+            IDBKeyRange.bound(prefix, prefix + '\uffff'));
+          request.onsuccess = () => resolve(request.result || []);
+          request.onerror = () => reject(request.error || new Error('Unable to read the owner-scoped workspace-operation envelopes.'));
+        });
+        const envelope = envelopes.find(item => item && item.kind === 'workspace-operation' &&
+          item.ownerId === ownerId && item.operationId === pending?.operationId);
+        const deltaChange = recovery?.outbox?.groups?.flatMap(group => group.changes || [])
+          .find(change => change.collection === 'topics' && String(change.id) === topicId &&
+            change.operation === 'put' && change.value?.notes === notes);
+        const envelopeTopic = envelope?.payload?.state?.topics?.find(item => String(item.id) === topicId);
+        return {
+          owner: localStorage.getItem('nexus.cloud.last-user-id'),
+          localNotes: topic?.notes || null,
+          pendingNotes: pending?.payload?.state?.topics?.find(item => String(item.id) === topicId)?.notes || null,
+          pendingOperationId: pending?.operationId || null,
+          envelopeFound: !!envelope,
+          envelopeOwner: envelope?.ownerId || null,
+          envelopeOperationId: envelope?.operationId || null,
+          envelopeNotes: envelopeTopic?.notes || null,
+          envelopeHash: envelope?.requestHash || null,
+          envelopeGeneration: envelope?.generation || null,
+          envelopeWorkspaceRevision: Number.isSafeInteger(Number(envelope?.workspaceRevision))
+            ? Number(envelope.workspaceRevision) : null,
+          recoveryOk: recovery?.ok === true,
+          recoveryGeneration: recovery?.activeGeneration || null,
+          recoveryWorkspaceRevision: Number.isSafeInteger(Number(recovery?.workspaceRevision))
+            ? Number(recovery.workspaceRevision) : null,
+          deltaEditPresent: !!deltaChange,
+          cloudStatus: String(document.querySelector('#cloudStatus')?.textContent || '').trim(),
+          saveStatus: String(document.querySelector('#saveStatus')?.textContent || '').trim()
+        };
+      } finally {
+        database.close();
+      }
+    }, { ownerId: ownerA, topicId: heldEditTopicId, notes: heldEditNotes });
+    assert.equal(heldEditEvidence.owner, ownerA,
+      'an ordinary edit during a held remote request must remain bound to Account A');
+    assert.equal(heldEditEvidence.localNotes, heldEditNotes,
+      'the held-request edit must be present in the live local workspace');
+    assert.equal(heldEditEvidence.pendingNotes, heldEditNotes,
+      'the held-request edit must be present in the legacy snapshot queue');
+    assert.equal(heldEditEvidence.envelopeFound, true,
+      'the held-request edit must have its atomic workspace-operation envelope before the UI reports saved');
+    assert.equal(heldEditEvidence.envelopeOwner, ownerA);
+    assert.equal(heldEditEvidence.envelopeOperationId, heldEditEvidence.pendingOperationId,
+      'the legacy snapshot queue and versioned operation envelope must identify the same accepted edit');
+    assert.equal(heldEditEvidence.envelopeNotes, heldEditNotes);
+    assert.match(heldEditEvidence.envelopeHash || '', /^[a-f0-9]{64}$/);
+    assert.equal(heldEditEvidence.envelopeGeneration, heldEditEvidence.recoveryGeneration);
+    assert.equal(heldEditEvidence.envelopeWorkspaceRevision, heldEditEvidence.recoveryWorkspaceRevision);
+    assert.equal(heldEditEvidence.recoveryOk, true);
+    assert.equal(heldEditEvidence.deltaEditPresent, true,
+      'the held-request edit must remain in the owner-bound Delta outbox');
+    assert.equal(heldEditEvidence.saveStatus, 'Saved on this device',
+      'the UI may report Saved only after the IndexedDB transaction commits');
+    assert.notEqual(heldEditEvidence.cloudStatus, 'Synced',
+      'a held remote request must not be represented as cloud-synced');
+    recoveryFailureContext.expectedNotes = heldEditNotes;
+    recoveryFailureContext.pendingOperationId = heldEditEvidence.pendingOperationId;
+    console.log('DLA10D_EDIT_DURING_HELD_REMOTE_REQUEST=' + JSON.stringify(heldEditEvidence));
   } finally {
     if (releaseReturnARead) releaseReturnARead();
     await page.unroute(initialAReadPattern, holdReturnARead);
@@ -2231,10 +2405,27 @@ try {
     await page.waitForFunction(startedAt => {
       try {
         const parsed = JSON.parse(localStorage.getItem('nexus.syncdiag.session.v1') || '[]');
-        return Array.isArray(parsed) && parsed.some(event =>
+        const events = Array.isArray(parsed) ? parsed : [];
+        const initialVerified = events.some(event =>
           event && event.stage === 'initial-sync-verification' &&
           typeof event.at === 'string' && event.at >= startedAt && event.ok === true
         );
+        const recoveryComplete = events.some(event =>
+          event && event.stage === 'snapshot-recovery-complete' &&
+          typeof event.at === 'string' && event.at >= startedAt && event.ok === true
+        );
+        const deltaRecoveryVerified = events.some(event =>
+          event && event.stage === 'delta-recovery-verification' &&
+          typeof event.at === 'string' && event.at >= startedAt && event.ok === true
+        );
+        const deltaSyncVerified = events.some(event =>
+          event && event.stage === 'delta-sync-result' &&
+          typeof event.at === 'string' && event.at >= startedAt &&
+          event.ok === true && event.skipped !== true
+        );
+        const status = String(document.querySelector('#cloudStatus')?.textContent || '').trim();
+        return status === 'Synced' &&
+          (initialVerified || (recoveryComplete && deltaRecoveryVerified && deltaSyncVerified));
       } catch (_) { return false; }
     }, accountAReturnStartedIso, { timeout: 180000 });
     await waitForAccountAndStatus(appEmailA, ownerA, 'Synced', 30000);
