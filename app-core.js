@@ -315,7 +315,9 @@
     const entries=[{key:STORAGE_KEY,value:JSON.stringify(data)}];
     const revisionEntry=workspaceEntityRevisionEntry();
     if(revisionEntry)entries.push(revisionEntry);
-    queue.commitWorkspace(localStorage,entries,{state:data,featureState},{returnOperationPayload:false});
+    const owner=localStorage.getItem('nexus.cloud.last-user-id')||'';
+    const commit=queue.commitWorkspace(localStorage,entries,{state:data,featureState},{returnOperationPayload:false});
+    if(owner&&(!commit||commit.queued!==true))throw new Error('Owner-scoped curriculum repair could not be queued safely.');
   }
   function loadAndRepair(data){
     const normalized=normalizeState(data);
@@ -426,7 +428,8 @@
       // Persist tracker, Study Hub state and the pending cloud snapshot in one atomic
       // queue commit. The cloud hook below only records that this commit has happened;
       // it must not serialize and enqueue the same workspace a second time.
-      window.NexusOfflineSyncQueue.commitWorkspace(localStorage,workspaceEntries,{state,featureState},{returnOperationPayload:false,entityChanges:frozenEntityChanges,trackerRoot,featureRoot,replaceEntities:entityReplace});
+      const queueCommit=window.NexusOfflineSyncQueue.commitWorkspace(localStorage,workspaceEntries,{state,featureState},{returnOperationPayload:false,entityChanges:frozenEntityChanges,trackerRoot,featureRoot,replaceEntities:entityReplace});
+      if(workspaceOwner&&(!queueCommit||queueCommit.queued!==true))throw new Error('Owner-scoped durable workspace operation was not queued; the save was not accepted.');
       const storage=window.NexusStorage;
       if(storage&&typeof storage.isEnabled==='function'&&storage.isEnabled()&&typeof storage.flush==='function'){
         const durableFlush=window.NexusTrackDurableSave
