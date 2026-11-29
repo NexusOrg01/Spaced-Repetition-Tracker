@@ -1804,6 +1804,15 @@ ready=true;const adoptedUpload=await upload();deltaSyncAttemptedDuringInitializa
  }
 }else{await resetToEmpty(newUserId);ready=true;enqueueInitialSnapshot(newUserId);const uploaded=await upload();deltaSyncAttemptedDuringInitialization=true;if(!uploaded)say('A clean workspace was saved locally, but its cloud state is not yet verified. Nexus will retry automatically.');else say('A clean workspace was created for this account.');}localStorage.setItem(OWNER_KEY,newUserId);lastUserId=newUserId;
 if(ready&&remote&&remote.payload&&!deltaSyncAttemptedDuringInitialization){
+ // The workspace is still inside the same initialization task: no user input can
+ // interleave before this first upload begins. Retire any compatibility snapshot
+ // queued by restore-time rendering so the verified cloud payload is the clean
+ // merge base. Subsequent user edits occur after upload starts and remain queued.
+ const restoreQueue=window.NexusOfflineSyncQueue;
+ const restorePending=restoreQueue&&typeof restoreQueue.getPending==='function'
+  ?restoreQueue.getPending(localStorage,newUserId):null;
+ if(restorePending&&typeof restoreQueue.archive==='function')
+  restoreQueue.archive(localStorage,newUserId,'verified-cloud-restore');
  // Cloud restore is read-only for the compatibility snapshot, but in Delta mode
  // this device must still establish/advance its own cursor and pull remote ops.
  const restoredSync=await upload();deltaSyncAttemptedDuringInitialization=true;
