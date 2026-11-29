@@ -49,6 +49,10 @@
       const featureRoot=JSON.parse(JSON.stringify(featureEntityRoot()));
       const owner=localStorage.getItem('nexus.cloud.last-user-id')||'';
       const workspaceEntries=[{key:FEATURE_KEY,value:featureSnapshot}];
+      const fsrsSettings=window.NexusFSRS?.settings?.();
+      if(fsrsSettings&&typeof fsrsSettings==='object'){
+        workspaceEntries.push({key:'nexus.fsrs.settings.v1',value:JSON.stringify(fsrsSettings)});
+      }
       if(owner&&(frozenEntityChanges===null||frozenEntityChanges.length)){
         const entityRevisionKey=window.NexusStorage?.getWorkspaceEntityRevisionKey?.(owner);
         if(entityRevisionKey)workspaceEntries.push({
@@ -103,7 +107,7 @@
   // Used only by the synchronous offline-queue commit, which serializes the payload
   // before returning. Other consumers should continue using the defensive clone above.
   window.NexusGetFeatureStateForCommit=()=>fsState;
-  window.NexusSetFeatureState=(value,options={})=>{focusGoalCacheKey='';fsState=window.NexusNormalizeFeatureState(value);if(options.applyFsrs!==false&&window.NexusFSRS&&typeof window.NexusFSRS.setSettings==='function')window.NexusFSRS.setSettings(fsState.fsrsSettings,{syncFeature:false,persist:options.persist!==false});focusStart=fsState.focusStartedAt?new Date(fsState.focusStartedAt).getTime():null;focusPausedAt=fsState.focusPausedAt?new Date(fsState.focusPausedAt).getTime():null;focusTopicId=fsState.focusTopicId||'';focusSubjectId=fsState.focusSubjectId||'';if(focusTimer){clearInterval(focusTimer);focusTimer=null;}if(focusStart)focusTimer=setInterval(refreshLiveFocusUi,1000);if(options.persist!==false)saveFs(null);if(options.render!==false)renderHub();if(focusStart&&options.render!==false)refreshLiveFocusUi();return true;};
+  window.NexusSetFeatureState=(value,options={})=>{focusGoalCacheKey='';fsState=window.NexusNormalizeFeatureState(value);if(options.applyFsrs!==false&&window.NexusFSRS&&typeof window.NexusFSRS.setSettings==='function')window.NexusFSRS.setSettings(fsState.fsrsSettings,{syncFeature:false,persist:false});focusStart=fsState.focusStartedAt?new Date(fsState.focusStartedAt).getTime():null;focusPausedAt=fsState.focusPausedAt?new Date(fsState.focusPausedAt).getTime():null;focusTopicId=fsState.focusTopicId||'';focusSubjectId=fsState.focusSubjectId||'';if(focusTimer){clearInterval(focusTimer);focusTimer=null;}if(focusStart)focusTimer=setInterval(refreshLiveFocusUi,1000);if(options.persist!==false)saveFs(null);if(options.render!==false)renderHub();if(focusStart&&options.render!==false)refreshLiveFocusUi();return true;};
   let cascadeUndoState=null;
   function captureCascadeUndo(){
     // Cascade deletes replace these arrays and mutate only the target map. Keep the
