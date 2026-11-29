@@ -1077,7 +1077,7 @@ assert.match(source,
   /status\('Account verification delayed'\);\s*say\('Checking the current account session before resuming cloud sync\. Your local workspace is hidden until session ownership is verified\.'\);/,
   'the mismatched auth event must hide the prior workspace while session ownership is uncertain');
 assert.match(source,
-  /function schedule\(\)\{if\(authSessionVerificationPending\|\|/,
+  /function schedule\(\)\{\s*if\(authSessionVerificationPending\|\|/,
   'normal upload scheduling must pause until a mismatched auth session has been verified');
 assert.match(source,
   /async function assertActiveUser\(userId,expectedEpoch=sessionEpoch\)\{\s*if\(authSessionVerificationPending\|\|expectedEpoch!==sessionEpoch/,
