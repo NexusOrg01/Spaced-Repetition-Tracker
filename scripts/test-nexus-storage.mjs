@@ -3568,6 +3568,12 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     const outbox=await reloaded.api.readWorkspacePendingOperations(ownerD);
     const workspace=await reloaded.api.getWorkspace(ownerD);
     const projection=await reloaded.api.readWorkspaceEntities(ownerD);
+    // Read the persisted manifest directly: a deliberately blocked replacement
+    // must not expose a stale projection through readWorkspaceEntities(), but its
+    // operation envelope must still be bound to the last committed owner generation.
+    const manifest=migrationMeta.get('workspace-entities:'+encodeURIComponent(ownerD));
+    assert.ok(manifest&&manifest.ownerId===ownerD&&typeof manifest.activeGeneration==='string'&&manifest.activeGeneration,
+      label+' must retain the owner-bound durable projection manifest');
     const rawOperations=Array.from(getReloadedOutboxRows().values())
       .filter(row=>row&&row.kind==='workspace-operation'&&row.ownerId===ownerD&&row.deliveryState!=='acknowledged');
     assert.equal(rawOperations.length,1,label+' must retain exactly one unresolved latest durable operation envelope');
@@ -3596,7 +3602,13 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     assert.equal(operation.protocolVersion,1,label+' must retain the versioned operation protocol');
     assert.match(operation.requestHash||'',/^[a-f0-9]{64}$/,label+' must retain a stable request hash');
     assert.equal(operation.workspaceRevision,workspace.workspaceRevision,label+' envelope must bind to the committed workspace revision');
-    assert.equal(operation.generation,projection.generation,label+' envelope must bind to the active projection generation');
+    assert.equal(operation.generation,manifest.activeGeneration,label+' envelope must bind to the last committed owner projection generation');
+    if(staged.projectionSyncBlocked){
+      assert.equal(projection,null,label+' must not expose a stale projection while protected outbox recovery is pending');
+    }else{
+      assert.ok(projection&&projection.generation,label+' must expose a readable verified projection');
+      assert.equal(projection.generation,manifest.activeGeneration,label+' readable projection must match the durable manifest generation');
+    }
     assert.equal(operation.deliveryState,'pending',label+' must remain pending rather than being falsely acknowledged while projection recovery is blocked');
     const normalizeJson=value=>JSON.parse(JSON.stringify(value));
     assert.deepEqual(normalizeJson(workspace.state),normalizeJson(operation.payload.state),label+' workspace snapshot and operation envelope must commit the same normalized tracker state');
