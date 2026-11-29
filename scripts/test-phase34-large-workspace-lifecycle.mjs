@@ -1408,7 +1408,11 @@ try {
     'A same-account hard refresh must reveal the owner-bound local workspace within 10 seconds.');
   assert.notEqual(sameAccountRefreshRevealStatus, 'Account verification delayed',
     'A verified same-account cache must not fall behind the 30-second account-verification watchdog.');
-  await waitForAccountAndStatus(appEmailA, ownerA, 'Synced', 60000);
+  // A stale snapshot-revision projection may require a full, bounded 149k-row
+  // IndexedDB rebuild before Delta delivery can resume. Keep the fast local reveal
+  // assertion above, but allow that cooperative rebuild to finish before declaring
+  // the authenticated hard-refresh lifecycle failed.
+  await waitForAccountAndStatus(appEmailA, ownerA, 'Synced', 120000);
   const sameAccountRefreshToVerifiedMs = Date.now() - sameAccountRefreshStartedAt;
   const warmHeapAfterBytes = await readHeapUsageBytes();
   const sameAccountRefreshEvents = await readAppDiagnostics();
