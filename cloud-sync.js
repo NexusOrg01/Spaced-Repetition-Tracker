@@ -2907,6 +2907,7 @@ async function performUpload(){
      acknowledgedCount:Number.isSafeInteger(deltaResult.acknowledgedCount)?deltaResult.acknowledgedCount:null,
      rounds:Number.isSafeInteger(deltaResult.rounds)?deltaResult.rounds:null,compactionPending,cleanupPending,
      reason:typeof deltaResult.reason==='string'?deltaResult.reason:null,
+     failureReason:typeof deltaResult.reason==='string'?deltaResult.reason:null,
      recovered:deltaResult.recovered===true,
      recoveryTriggerReason:typeof deltaResult.recoveryTriggerReason==='string'?deltaResult.recoveryTriggerReason:'other',
      recoverySnapshotRevision:Number.isSafeInteger(deltaResult.recoverySnapshotRevision)?deltaResult.recoverySnapshotRevision:null,
