@@ -1594,8 +1594,15 @@
       const typed=prompt('To confirm, type RESET in capital letters:');
       if(typed!=='RESET'){alert('Cancelled');return;}
       startUndoWorkspaceReplace('All data reset.');
-      localStorage.removeItem(STORAGE_KEY);OLD_KEYS.forEach(key=>localStorage.removeItem(key));
-      state=baseState();save({replaceEntities:true});renderAll();
+      state=baseState();
+      const resetPersisted=save({replaceEntities:true});
+      const resetDurable=window.NexusPendingDurableSaveNotification;
+      if(resetPersisted&&resetDurable&&typeof resetDurable.then==='function'){
+        resetDurable.then(()=>OLD_KEYS.forEach(key=>localStorage.removeItem(key))).catch(()=>{});
+      }else if(resetPersisted){
+        OLD_KEYS.forEach(key=>localStorage.removeItem(key));
+      }
+      renderAll();
     };
     document.getElementById('toggleTopicFilters')?.addEventListener('click',()=>{
       const bar=document.getElementById('topicFiltersBar');if(!bar)return;
