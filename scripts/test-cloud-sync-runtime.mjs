@@ -1121,7 +1121,7 @@ assert.match(source,
   /function lockWorkspaceBeforeAccountChange\(\)\{[\s\S]*?app\.inert=false;[\s\S]*?view\.inert=true/,
   'account rotation must synchronously detach old-owner views without disabling the shell');
 assert.match(source,
-  /const text=requestedText==='Synced'&&\(!ready\|\|authSessionVerificationPending\)\?'Sync pending':requestedText/,
+  /const text=requestedText==='Synced'&&\(!ready\|\|authSessionVerificationPending\|\|!cloudVerificationStarted\)\?'Sync pending':requestedText/,
   'a Synced label must be downgraded until local readiness and auth ownership are established');
 assert.match(source,
   /status=m=>\{const rendered=setCloudStatus\(m\);if\(rendered==='Synced'\)/,
