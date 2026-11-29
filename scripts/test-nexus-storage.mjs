@@ -3361,12 +3361,18 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.equal(hubOutbox.ok,true);
   assert.deepEqual(hubOutbox.operations.map(item=>item.operationId),[hubCommit.result.operation.operationId],
     'the latest unattempted Study Hub save should safely supersede the earlier review snapshot');
-  assert.deepEqual(hubOutbox.operations[0].supersededOperationIds,[reviewCommit.result.operation.operationId]);
+  assert.deepEqual(hubOutbox.operations[0].supersededOperationIds.slice().sort(),
+    [reviewCommit.result.operation.operationId,replacementCommit.result.operation.operationId].sort(),
+    'supersession lineage must retain both the direct predecessor and its earlier unattempted predecessor');
+  assert.equal(hubOutbox.operations[0].supersededOperationCount,2);
+  assert.equal(queue.getPending(localStorage,ownerA).operationId,hubCommit.result.operation.operationId,
+    'the legacy snapshot queue and versioned envelope must identify the same latest Study Hub save');
   assert.equal(hubOutbox.operations[0].payload.featureState.journal[0].id,'journal-A1');
 
   // Inject a transaction failure through the actual queue API. Snapshot,
   // legacy queue and operation envelope must all roll back together.
   const beforeFailure=await loaded.api.getWorkspace(ownerA);
+  const beforeFailureRevision=loaded.api.getStatus().revision;
   const beforeFailureOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
   const durableLegacyQueueBefore=native.getItem(queue.KEY);
   const failedState=clone(reviewedState);
@@ -3380,6 +3386,10 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const afterFailure=await loaded.api.getWorkspace(ownerA);
   assert.deepEqual(afterFailure.state,beforeFailure.state,
     'a failed integrated transaction must not publish a new owner-scoped snapshot');
+  assert.equal(afterFailure.workspaceRevision,beforeFailure.workspaceRevision,
+    'a failed integrated transaction must not advance the durable workspace revision');
+  assert.equal(loaded.api.getStatus().revision,beforeFailureRevision,
+    'a failed integrated transaction must not advance the IndexedDB commit revision');
   const afterFailureOutbox=await loaded.api.readWorkspacePendingOperations(ownerA);
   assert.deepEqual(afterFailureOutbox.operations.map(item=>item.operationId),
     beforeFailureOutbox.operations.map(item=>item.operationId),
@@ -3401,7 +3411,19 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   assert.equal(retryOutbox.ok,true);
   assert.equal(retryOutbox.operations.length,1);
   assert.equal(retryOutbox.operations[0].payload.state.topics[0].name,'This write must roll back');
-  assert.deepEqual(retryOutbox.operations[0].supersededOperationIds,[hubCommit.result.operation.operationId]);
+  assert.deepEqual(retryOutbox.operations[0].supersededOperationIds.slice().sort(),
+    [hubCommit.result.operation.operationId,reviewCommit.result.operation.operationId,
+      replacementCommit.result.operation.operationId].sort(),
+    'a retry must preserve the full transitive supersession lineage');
+  assert.equal(retryOutbox.operations[0].supersededOperationCount,3);
+  const retryWorkspace=await loaded.api.getWorkspace(ownerA);
+  const retryProjection=await loaded.api.readWorkspaceEntities(ownerA);
+  assert.equal(retryOutbox.operations[0].workspaceRevision,retryWorkspace.workspaceRevision,
+    'the retried envelope must bind to the exact committed workspace revision');
+  assert.equal(retryOutbox.operations[0].generation,retryProjection.generation,
+    'the retried envelope must bind to the active owner generation');
+  assert.equal(queue.getPending(localStorage,ownerA).operationId,retryOutbox.operations[0].operationId,
+    'the legacy queue and retried versioned envelope must remain operation-identical');
 
   // A→B→A account switching must reuse each owner's own projection and never
   // force a normal replacement over a pending Delta outbox.
