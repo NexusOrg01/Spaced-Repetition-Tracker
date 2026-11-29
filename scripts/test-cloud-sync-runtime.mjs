@@ -28,8 +28,42 @@ const appCoreSource = readFileSync(resolve(root, 'app-core.js'), 'utf8');
 const studyHubSource = readFileSync(resolve(root, 'study-hub.js'), 'utf8');
 const timeoutBudgetMatch = source.match(/const SYNC_REQUEST_TIMEOUT_MS=([0-9]+),SESSION_INITIALIZATION_TIMEOUT_MS=([0-9]+)/);
 assert.ok(timeoutBudgetMatch, 'the upload and initialization safety deadlines must remain explicit and testable');
-assert.ok(Number(timeoutBudgetMatch[2]) > Number(timeoutBudgetMatch[1]),
-  'session initialization must not cancel a valid upload/recovery before its own bounded sync deadline');
+assert.ok(Number(timeoutBudgetMatch[1]) > 0 && Number(timeoutBudgetMatch[2]) > 0,
+  'short operation and foreground initialization deadlines must remain explicit and positive');
+const uploadScopeMatch=source.match(/const uploadScope=createSyncAbortScope\(\s*sessionAbortController&&sessionAbortController\.signal,0\s*\)/);
+assert.ok(uploadScopeMatch,
+  'the long-running upload/recovery coordinator must use a session-scoped, no-aggregate-timeout abort scope');
+
+const abortScopeStart=source.indexOf('function syncCancelledError(');
+const abortScopeEnd=source.indexOf('\nfunction attachAbortSignal',abortScopeStart);
+assert.ok(abortScopeStart>=0&&abortScopeEnd>abortScopeStart,
+  'the abort-scope helper must remain independently testable');
+const staleInitializationController=new AbortController();
+staleInitializationController.abort(new Error('previous initialization scope expired'));
+const sessionController=new AbortController();
+const abortScopeSandbox={
+  AbortController,setTimeout,clearTimeout,
+  activeInitializationScope:{signal:staleInitializationController.signal},
+  sessionAbortController:sessionController
+};
+vm.createContext(abortScopeSandbox);
+vm.runInContext(source.slice(abortScopeStart,abortScopeEnd)+
+  '\nglobalThis.__createSyncAbortScope=createSyncAbortScope;',abortScopeSandbox,
+  {filename:'sync-abort-scope-regression.js'});
+const backgroundRecoveryScope=abortScopeSandbox.__createSyncAbortScope(sessionController.signal,0);
+assert.equal(backgroundRecoveryScope.signal.aborted,false,
+  'an explicit session signal must take precedence over an expired initialization scope');
+assert.equal(backgroundRecoveryScope.timedOut(),false,
+  'session-scoped recovery must not start an aggregate timer');
+assert.equal(await backgroundRecoveryScope.race(
+  new Promise(resolve=>setTimeout(()=>resolve('recovery-finished'),15)),
+  'long-running local recovery'),'recovery-finished',
+  'a valid long-running local recovery must be allowed to finish past the old aggregate deadline');
+const sessionAbortWait=backgroundRecoveryScope.race(new Promise(()=>{}),'session cancellation');
+sessionController.abort();
+await assert.rejects(sessionAbortWait,error=>error&&error.code==='NEXUS_SYNC_CANCELLED',
+  'an account/session change must still cancel the recovery immediately');
+backgroundRecoveryScope.clear();
 const cooperativeScheduleStart=source.indexOf('function schedule(){');
 const cooperativeScheduleEnd=source.indexOf(String.fromCharCode(10)+'function createSafeAuthStorage',cooperativeScheduleStart);
 assert.ok(cooperativeScheduleStart>=0&&cooperativeScheduleEnd>cooperativeScheduleStart,
