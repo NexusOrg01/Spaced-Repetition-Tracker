@@ -171,7 +171,9 @@ assert.ok(workspaceReset.includes('entityChanges:null') && workspaceReset.includ
   workspaceReset.includes(csvFlush) && workspaceReset.indexOf(csvFlush) < workspaceReset.indexOf('state=resetState;'),
   'full workspace reset must commit its owner-scoped replacement envelope before publishing reset state');
 assert.ok(storageSource.includes('if (status && !pending.size &&') &&
-  storageSource.includes('persistWorkspaceOperations(()=>set(nextRevision))'),
+  storageSource.includes('const persistWorkspaceOperations = (storageRevision,onComplete) =>') &&
+  storageSource.includes('ownerId:operation.ownerId,operationId:operation.operationId,storageRevision,') &&
+  storageSource.includes('persistWorkspaceOperations(nextRevision,()=>set(nextRevision))'),
   'the save indicator must not switch to Saved while a newer local write remains queued; snapshot and operation still commit together');
 assert.ok(bootstrap.includes('registerServiceWorker();') && bootstrap.includes("navigator.serviceWorker.register('./sw.js', { scope: './' })"), 'the storage-gated bootstrap must register the service worker directly without waiting for the window load event');
 assert.ok(cloudSync.includes('await uploadScope.race(durableStorage.flush()'), 'cloud uploads must wait for the IndexedDB write queue to commit before selecting a snapshot');
