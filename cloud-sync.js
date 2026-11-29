@@ -349,14 +349,27 @@ function isTransientInitializationStatus(value){
  const normalized=normalizeSyncUiText(value).trim();
  return /^(Loading account\.{3}|Checking local and cloud data\.{3}|Comparing local and cloud data\.{3}|Restoring account workspace\.{3}|Syncing\.{3})$/.test(normalized);
 }
-function setCloudStatus(value){
- const node=el('cloudStatus');if(!node)return;
- const text=normalizeSyncUiText(value);node.textContent=text;
- node.setAttribute('data-sync-state',text==='Synced'?'synced':'attention');
- const busy=/^(connecting|loading account|checking local and cloud data|comparing local and cloud data|restoring account workspace|reconciling cloud changes|syncing|opening google sign-in|preparing email sign-in|preparing snapshot downgrade)\b/i.test(text);
- node.setAttribute('aria-busy',String(busy));
+function setWorkspacePhase(phase){
+ const root=typeof document!=='undefined'?document.documentElement:null;
+ if(root&&root.dataset)root.dataset.workspacePhase=phase;
 }
-const el=id=>document.getElementById(id),status=m=>{setCloudStatus(m);if(m==='Synced'){clearRetry();clearSyncVerificationWatchdog(true);}},say=m=>{if(el('cloudHelpText'))el('cloudHelpText').textContent=normalizeSyncUiText(m);updateConflictRecoveryButton();},config=()=>{if(isPreviewDeploymentOrigin())return {...STAGING_CONFIG};try{return {...DEFAULT_CONFIG,...JSON.parse(localStorage.getItem(CFG_KEY)||'{}')}}catch(_){return {...DEFAULT_CONFIG}}};
+function setCloudStatus(value){
+ const requestedText=normalizeSyncUiText(value);
+ const text=requestedText==='Synced'&&(!ready||authSessionVerificationPending)?'Sync pending':requestedText;
+ const node=el('cloudStatus');
+ if(node){
+  node.textContent=text;
+  node.setAttribute('data-sync-state',text==='Synced'?'synced':'attention');
+  const busy=/^(connecting|loading account|checking local and cloud data|comparing local and cloud data|restoring account workspace|reconciling cloud changes|syncing|opening google sign-in|preparing email sign-in|preparing snapshot downgrade)\b/i.test(text);
+  node.setAttribute('aria-busy',String(busy));
+ }
+ if(authSessionVerificationPending)setWorkspacePhase('auth');
+ else if(text==='Synced')setWorkspacePhase('synced');
+ else if(ready)setWorkspacePhase('cloud-verification');
+ else if(session&&session.user&&session.user.id)setWorkspacePhase('local-owner');
+ return text;
+}
+const el=id=>document.getElementById(id),status=m=>{const rendered=setCloudStatus(m);if(rendered==='Synced'){clearRetry();clearSyncVerificationWatchdog(true);}},say=m=>{if(el('cloudHelpText'))el('cloudHelpText').textContent=normalizeSyncUiText(m);updateConflictRecoveryButton();},config=()=>{if(isPreviewDeploymentOrigin())return {...STAGING_CONFIG};try{return {...DEFAULT_CONFIG,...JSON.parse(localStorage.getItem(CFG_KEY)||'{}')}}catch(_){return {...DEFAULT_CONFIG}}};
 // The callback must return to the exact deployment that initiated sign-in. If Supabase rejects this origin, fix its redirect allow-list; do not pin a callback to an older preview.
 function authRedirectUrl(){const target=new URL(location.pathname,location.origin);target.search='';target.hash='';return target.href;}
 function conflictRecoveryOwner(){return session&&session.user&&session.user.id||localStorage.getItem(OWNER_KEY)||'';}
@@ -3035,13 +3048,26 @@ async function ensureClient(){
 }
 let connectPromise=null,offlineReconnectRequired=false;
 function lockWorkspaceBeforeAccountChange(){
- // Lock synchronously in the auth callback, before a browser paint can expose the
- // previous account's DOM while the MutationObserver updates the guard overlay.
+ // Detach the old owner synchronously, but keep the app shell and navigation usable.
  if(typeof document==='undefined')return;
  const root=document.documentElement;
- if(root&&root.dataset)root.dataset.workspaceAuth='pending';
+ if(root&&root.dataset){root.dataset.workspaceAuth='pending';root.dataset.workspacePhase='auth';}
  const app=typeof document.querySelector==='function'?document.querySelector('.app'):null;
- if(app)app.inert=true;
+ if(app){
+  app.inert=false;
+  if(typeof app.setAttribute==='function')app.setAttribute('aria-busy','true');
+  const views=typeof app.querySelectorAll==='function'?Array.from(app.querySelectorAll('.view')):[];
+  for(const view of views){
+   view.inert=true;
+   if(typeof view.setAttribute==='function')view.setAttribute('aria-hidden','true');
+  }
+ }
+ if(typeof document.querySelectorAll==='function'){
+  document.querySelectorAll('dialog[open]').forEach(dialog=>{
+   try{if(typeof dialog.close==='function')dialog.close();else if(typeof dialog.removeAttribute==='function')dialog.removeAttribute('open');}
+   catch(_){if(typeof dialog.removeAttribute==='function')dialog.removeAttribute('open');}
+  });
+ }
  const overlay=typeof document.getElementById==='function'
   ?document.getElementById('workspaceIsolationLock'):null;
  if(overlay){
