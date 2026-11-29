@@ -84,8 +84,9 @@ assert.ok(appCore.includes('window.NexusGetTrackerEntityRootForCommit=') &&
   durableTrackerSave.includes('window.NexusTrackDurableSave(storage.flush())') &&
   durableTrackerSave.includes('durableFlush.catch(error=>{') &&
   durableTrackerSave.includes("key:'nexus.fsrs.cards.v1'") &&
-  durableTrackerSave.includes("key:'nexus.fsrs.settings.v1'"),
-  'tracker, FSRS compatibility caches, and operation metadata must share the durable-commit gate');
+  durableTrackerSave.includes("key:'nexus.fsrs.settings.v1'") &&
+  durableTrackerSave.includes('if(workspaceOwner&&(!queueCommit||queueCommit.queued!==true))'),
+  'tracker, FSRS compatibility caches, and a confirmed owner-scoped operation must share the durable-commit gate');
 const topicSave=section(appCore,'function saveTopic(e){','function deleteTopic(id){');
 const reviewSave=section(appCore,'function saveReview(rating=selectedReviewRating){','function selectReviewRating(rating){');
 const undoSave=section(appCore,'function undo(){','function subjectFor(topic){');
@@ -124,6 +125,10 @@ assert.ok(offlineQueue.includes('return u.commitLocalStorageAtomically(s,stored,
   offlineQueue.includes('durablePromise=Promise.resolve(write(s,out,{workspaceOperations:') &&
   offlineQueue.includes('return {queued:true,ownerUserId:owner,operation,durablePromise};'),
   'the actual offline queue API must expose the exact durable IndexedDB commit promise');
+const loadedRepair=section(appCore,'function persistLoadedRepair(data){','function loadAndRepair(data){');
+assert.ok(loadedRepair.includes('const commit=queue.commitWorkspace(') &&
+  loadedRepair.includes('if(owner&&(!commit||commit.queued!==true))'),
+  'owner-bound startup repairs must not silently bypass the versioned workspace-operation queue');
 assert.ok(storageSource.includes('generation:operation.generation') &&
   storageSource.includes('bindWorkspacePendingOperations') &&
   storageSource.includes('workspace_outbox_cursor_mismatch') &&
@@ -140,6 +145,7 @@ assert.ok(durableStudyHubSave.includes('entityChanges:frozenEntityChanges') &&
   durableStudyHubSave.includes('trackerRoot:window.NexusGetTrackerEntityRootForCommit?.(state)') &&
   durableStudyHubSave.includes('featureRoot,replaceEntities:frozenEntityChanges===null') &&
   durableStudyHubSave.includes("key:'nexus.fsrs.settings.v1'") &&
+  durableStudyHubSave.includes('if(owner&&(!queueCommit||queueCommit.queued!==true))') &&
   durableStudyHubSave.includes('window.NexusTrackDurableSave(storage.flush())') &&
   durableStudyHubSave.indexOf('window.NexusTrackDurableSave(storage.flush())') < durableStudyHubSave.indexOf('storage.syncWorkspaceEntities('),
   'all Study Hub saves and FSRS settings must persist their owner-scoped operation metadata atomically and gate Saved status on IndexedDB commit');
@@ -151,14 +157,17 @@ assert.ok(studyHub.includes("featureEntityPutChange('journal',entry)") &&
 const csvImport=section(studyHub,'async function importTopicCsv(file){','function backupPayload()');
 const csvFlush='window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush()';
 assert.ok(csvImport.includes('entityChanges:null') && csvImport.includes('replaceEntities:true') &&
+  csvImport.includes('if(owner&&(!queueCommit||queueCommit.queued!==true))') &&
   csvImport.includes(csvFlush) && csvImport.indexOf(csvFlush) < csvImport.indexOf('state=nextState;'),
   'CSV imports must durably commit a complete replacement envelope before publishing the imported state');
 const jsonRestore=section(studyHub,'async function restoreOrMerge(file){','function formatElapsed(');
 assert.ok(jsonRestore.includes('entityChanges:null') && jsonRestore.includes('replaceEntities:true') &&
+  jsonRestore.includes('if(owner&&(!queueCommit||queueCommit.queued!==true))') &&
   jsonRestore.includes(csvFlush) && jsonRestore.indexOf(csvFlush) < jsonRestore.indexOf('committed=true'),
   'JSON REPLACE/MERGE restore must not report success before its complete durable envelope commits');
 const workspaceReset=section(studyHub,'resetAll=async function(){','// Gentle reminder check');
 assert.ok(workspaceReset.includes('entityChanges:null') && workspaceReset.includes('replaceEntities:true') &&
+  workspaceReset.includes('if(owner&&(!resetCommit||resetCommit.queued!==true))') &&
   workspaceReset.includes(csvFlush) && workspaceReset.indexOf(csvFlush) < workspaceReset.indexOf('state=resetState;'),
   'full workspace reset must commit its owner-scoped replacement envelope before publishing reset state');
 assert.ok(storageSource.includes('if (status && !pending.size &&') &&
