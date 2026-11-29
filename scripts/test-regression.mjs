@@ -130,7 +130,7 @@ assert.ok(csvImportBody.includes('commitWorkspace')&&csvImportBody.includes('rep
   'CSV import must commit its owner snapshot, revision, legacy queue and replacement envelope before swapping the in-memory workspace or reporting completion');
 
 const restoreStart=studyHub.indexOf('async function restoreOrMerge(file){');
-const restoreEnd=studyHub.indexOf('function fullBackup()',restoreStart);
+const restoreEnd=studyHub.indexOf('function formatElapsed(ms)',restoreStart);
 const restoreBody=restoreStart>=0&&restoreEnd>restoreStart?studyHub.slice(restoreStart,restoreEnd):'';
 assert.ok(restoreBody.includes('commitWorkspace')&&restoreBody.includes("archivePending:mode==='REPLACE'")&&
   restoreBody.includes('await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());')&&
