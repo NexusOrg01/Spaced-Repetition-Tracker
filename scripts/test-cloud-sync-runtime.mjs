@@ -23,6 +23,9 @@ globalThis.NexusCurriculumPacks = commerceCatalogue.packs;
 const commercePack = commerceCatalogue.packs.find(pack => pack.id === 'sl-al-commerce-si');
 const workspaceMerge = require('../workspace-sync-merge.js');
 const source = readFileSync(resolve(root, 'cloud-sync.js'), 'utf8');
+const workspaceIsolationGuardSource = readFileSync(resolve(root, 'workspace-isolation-guard.js'), 'utf8');
+const appCoreSource = readFileSync(resolve(root, 'app-core.js'), 'utf8');
+const studyHubSource = readFileSync(resolve(root, 'study-hub.js'), 'utf8');
 const timeoutBudgetMatch = source.match(/const SYNC_REQUEST_TIMEOUT_MS=([0-9]+),SESSION_INITIALIZATION_TIMEOUT_MS=([0-9]+)/);
 assert.ok(timeoutBudgetMatch, 'the upload and initialization safety deadlines must remain explicit and testable');
 assert.ok(Number(timeoutBudgetMatch[2]) > Number(timeoutBudgetMatch[1]),
@@ -1038,14 +1041,59 @@ assert.match(source,
   /const callbackEpoch=sessionEpoch;[\s\S]*?if\(!authInitializationCallbackIsCurrent\(uid,callbackEpoch\)\)return;/,
   'the actual deferred sign-in initialization callback must be fenced by the epoch that scheduled it');
 assert.match(indexHtml,
-  /html\[data-workspace-auth="pending"\] \.app\s*\{\s*visibility:\s*hidden\s*!important;/,
-  'the first-paint pending state must hide the full app before account verification');
+  /data-workspace-phase="starting"/,
+  'the first paint must expose an explicit startup phase');
 assert.match(indexHtml,
-  /#workspaceIsolationLock\{[^}]*background:\s*var\(--bg,#09090b\)/,
-  'the account isolation surface must use a fully opaque background');
+  /html\[data-workspace-auth="pending"\] \.app\s*\{\s*visibility:\s*visible\s*!important;/,
+  'the application shell must render before auth or remote verification');
+assert.match(indexHtml,
+  /html\[data-workspace-auth="pending"\] \.app\s*>\s*\.view\s*\{\s*display:\s*none\s*!important;/,
+  'owner-bound views must remain hidden until local ownership is verified');
+assert.match(indexHtml,
+  /html\[data-workspace-auth="pending"\] \.app\s*>\s*#workspaceIsolationLock\s*\{\s*display:\s*flex\s*!important;/,
+  'the initial shell must show a non-modal account-resolution state');
+assert.ok(indexHtml.indexOf('</nav>') < indexHtml.indexOf('<div id="workspaceIsolationLock"') &&
+  indexHtml.indexOf('<div id="workspaceIsolationLock"') < indexHtml.indexOf('<section class="view active" id="view-overview">'),
+  'the account-resolution shell must sit inside the app between navigation and owner-bound views');
+assert.match(indexHtml,
+  /#workspaceIsolationLock\{[^}]*position:\s*relative[^}]*background:\s*transparent/,
+  'the account-resolution surface must be an inline shell state, not a full-screen modal');
 assert.doesNotMatch(indexHtml,
-  /#workspaceIsolationLock\{[^}]*background:\s*rgba\(/,
-  'the isolation background must not reveal prior-account content through transparency');
+  /#workspaceIsolationLock\{[^}]*position:\s*fixed/,
+  'account resolution must not cover the full screen');
+assert.match(indexHtml,/html\[data-workspace-auth="pending"\] #saveStatus/,
+  'the shell must not show a premature local-saved label before owner readiness');
+assert.match(indexHtml,/html\[data-workspace-auth="pending"\] #moreMenu/,
+  'backup and restore controls must remain unavailable while the owner is unresolved');
+assert.match(indexHtml,/html\[data-workspace-auth="pending"\] #toast/,
+  'a previous-owner toast must not remain visible during account rotation');
+assert.match(indexHtml,/<div id="workspaceIsolationLock"[^>]*role="status" aria-live="polite"/,
+  'the shell status must be non-modal and announced accessibly');
+assert.doesNotMatch(indexHtml,/<div id="workspaceIsolationLock"[^>]*aria-modal="true"/,
+  'account resolution must not create a modal lock');
+assert.match(workspaceIsolationGuardSource,/app\.inert=false/,
+  'the isolation guard must keep the app shell interactive while ownership is unresolved');
+assert.match(workspaceIsolationGuardSource,/workspaceViews\.forEach\(view=>\{view\.inert=decision\.locked/,
+  'only owner-bound workspace views may be made inert during account resolution');
+assert.match(workspaceIsolationGuardSource,/dataset\.workspacePhase/,
+  'auth, local-owner and local-ready phases must be represented explicitly');
+assert.match(source,
+  /function lockWorkspaceBeforeAccountChange\(\)\{[\s\S]*?app\.inert=false;[\s\S]*?view\.inert=true/,
+  'account rotation must synchronously detach old-owner views without disabling the shell');
+assert.match(source,
+  /const text=requestedText==='Synced'&&\(!ready\|\|authSessionVerificationPending\)\?'Sync pending':requestedText/,
+  'a Synced label must be downgraded until local readiness and auth ownership are established');
+assert.match(source,
+  /status=m=>\{const rendered=setCloudStatus\(m\);if\(rendered==='Synced'\)/,
+  'retry and verification watchdogs may clear only after the rendered status is genuinely Synced');
+assert.match(source,/function setWorkspacePhase\(phase\)/,
+  'the cloud coordinator must publish the separate cloud-verification and synced phases');
+assert.ok(appCoreSource.includes('window.NexusPendingDurableSaveNotification') &&
+  appCoreSource.includes('Promise.resolve(pending).then') &&
+  appCoreSource.includes('Saving to this device — ') &&
+  appCoreSource.includes('NexusTrackDurableSave(storage.flush())') &&
+  studyHubSource.includes('NexusTrackDurableSave') && studyHubSource.includes('storage.flush()'),
+  'topic, review/history and Study Hub success messaging must remain pending until the shared durable IndexedDB save transaction completes');
 
 // Timeout errors must carry the actual scope duration and operation label, rather
 // than rewriting 30/60/120-second deadlines as the global 180-second deadline.
@@ -3077,6 +3125,10 @@ const stampStalledA='2026-11-21T02:00:00.000Z';
 const stampFastB='2026-11-21T02:01:00.000Z';
 rows.set(accountStalledA.id,{user_id:accountStalledA.id,payload:payloadStalledA,updated_at:stampStalledA});
 rows.set(accountFastB.id,{user_id:accountFastB.id,payload:payloadFastB,updated_at:stampFastB});
+assert.equal(queue.getPending(storage,accountFastB.id),null,
+  'the uncached incoming account must begin without a parked local snapshot');
+assert.equal(queue.getBase(storage,accountFastB.id),null,
+  'the uncached incoming account must begin without a verified local base');
 queue.rememberStamp(storage,accountStalledA.id,stampStalledA);
 queue.rememberBase(storage,accountStalledA.id,
   {state:payloadStalledA.state,featureState:payloadStalledA.featureState},stampStalledA);
