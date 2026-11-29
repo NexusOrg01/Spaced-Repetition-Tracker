@@ -577,6 +577,7 @@
   // Stale-generation cleanup is owner-fenced and yields between pages. A larger
   // bounded page avoids hundreds of tiny IndexedDB transactions on large workspaces.
   const ENTITY_PRUNE_BATCH_SIZE=4000;
+  const ENTITY_PRUNE_START_DELAY_MS=30000;
   // Permit inbound work beside local changes only after verifying every pending
   // sequence row atomically and proving that the entity IDs are disjoint.
   const ENTITY_REMOTE_APPLY_MAX_PENDING_CHANGES=10000;
@@ -947,12 +948,13 @@
   function entityPruneJobKey(ownerId,generation){
     return entityOwnerKey(ownerId)+'\\u0000'+String(generation||'');
   }
-  function scheduleInactiveWorkspaceEntityPrune(ownerId,activeGeneration){
+  function scheduleInactiveWorkspaceEntityPrune(ownerId,activeGeneration,delayMs=ENTITY_PRUNE_START_DELAY_MS){
     const owner=entityOwnerKey(ownerId),key=entityPruneJobKey(owner,activeGeneration);
     const existing=entityPruneJobs.get(key);
     if(existing)return existing;
     const job=new Promise(resolve=>{
-      if(root&&typeof root.setTimeout==='function')root.setTimeout(resolve,0);
+      const delay=Number.isSafeInteger(delayMs)&&delayMs>=0?Math.min(delayMs,300000):ENTITY_PRUNE_START_DELAY_MS;
+      if(root&&typeof root.setTimeout==='function')root.setTimeout(resolve,delay);
       else Promise.resolve().then(resolve);
     }).then(async()=>{
       const metrics={transactionWaitDurationMs:0,transactionCount:0,keyRangeWaitDurationMs:0,rowGenerationDurationMs:0};
@@ -1259,7 +1261,8 @@
       // Publishing the new generation makes it immediately authoritative.
       // Removing the previous immutable generation is housekeeping, not a
       // prerequisite for Delta delivery; schedule it cooperatively in the background.
-      scheduleInactiveWorkspaceEntityPrune(owner,generation);
+      scheduleInactiveWorkspaceEntityPrune(owner,generation,
+        Number.isSafeInteger(options.pruneDelayMs)&&options.pruneDelayMs>=0?options.pruneDelayMs:ENTITY_PRUNE_START_DELAY_MS);
       // Outbox rows are not superseded by a local projection rebuild. The
       // preflight above blocks non-recovery replacement while any owner-scoped
       // operation remains; only verified acknowledgement/recovery may retire them.
