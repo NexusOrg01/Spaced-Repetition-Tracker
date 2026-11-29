@@ -574,6 +574,9 @@
   const ENTITY_META_COLLECTIONS=['trackerMeta','featureMeta'];
   const ALL_ENTITY_COLLECTIONS=new Set([...TRACKER_ENTITY_COLLECTIONS,...FEATURE_ENTITY_COLLECTIONS,...ENTITY_META_COLLECTIONS]);
   const ENTITY_BATCH_SIZE=400;
+  // Stale-generation cleanup is owner-fenced and yields between pages. A larger
+  // bounded page avoids hundreds of tiny IndexedDB transactions on large workspaces.
+  const ENTITY_PRUNE_BATCH_SIZE=4000;
   // Permit inbound work beside local changes only after verifying every pending
   // sequence row atomically and proving that the entity IDs are disjoint.
   const ENTITY_REMOTE_APPLY_MAX_PENDING_CHANGES=10000;
@@ -896,7 +899,7 @@
             requestWaitRecorded=true;
             if(metrics)metrics.keyRangeWaitDurationMs+=Math.max(0,Date.now()-requestStartedAt);
           };
-          const request=tx.objectStore(WORKSPACES).getAll(range,ENTITY_BATCH_SIZE);
+          const request=tx.objectStore(WORKSPACES).getAll(range,ENTITY_PRUNE_BATCH_SIZE);
           request.onsuccess=()=>{recordRequestWait();set(request.result||[]);};
           request.onerror=recordRequestWait;
         },event=>recordProjectionTransaction(metrics,event));
@@ -931,7 +934,7 @@
           removed+=count;
           if(count===0)return {removed,scanned};
         }
-        if(rows.length<ENTITY_BATCH_SIZE)break;
+        if(rows.length<ENTITY_PRUNE_BATCH_SIZE)break;
         // Continue after the last key read, not the last key deleted. The next bounded
         // range therefore advances even when the entire page contained stale rows.
         afterKey=last.key;
