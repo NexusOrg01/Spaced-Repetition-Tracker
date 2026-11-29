@@ -134,7 +134,7 @@ const restoreEnd=studyHub.indexOf('function fullBackup()',restoreStart);
 const restoreBody=restoreStart>=0&&restoreEnd>restoreStart?studyHub.slice(restoreStart,restoreEnd):'';
 assert.ok(restoreBody.includes('commitWorkspace')&&restoreBody.includes("archivePending:mode==='REPLACE'")&&
   restoreBody.includes('await (window.NexusTrackDurableSave?window.NexusTrackDurableSave(storage.flush()):storage.flush());')&&
-  restoreBody.includes('committed=true;')&&restoreBody.includes('state=nextState;fsState=nextFeatures;'),
+  restoreBody.includes('committed=true;')&&restoreBody.includes('state=nextState;')&&restoreBody.includes('fsState=nextFeatures;'),
   'JSON MERGE/REPLACE restore must use the shared queue, preserve archived pending state when replacing, and wait for durable commit before applying the restored state');
 
 const resetStart=studyHub.indexOf('resetAll=async function(){');
