@@ -3589,7 +3589,7 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   for(let sequence=4;sequence<=100;sequence++){
     const next=clone(previousState);next.topics[0].name='C'+sequence;
     const result=await commitCWithoutProjectionSync(next);
-    const key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+result.operationId;
+    const key='workspace-operation-outbox:'+encodeURIComponent(ownerC)+':'+result.operation.operationId;
     const row=getReloadedOutboxRows().get(key);
     assert.ok(row,'every operation up to the hard queue bound must be persisted');
     getReloadedOutboxRows().set(key,{...row,deliveryState:'in_flight',attemptCount:1});
