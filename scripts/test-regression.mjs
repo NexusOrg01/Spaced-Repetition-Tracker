@@ -170,10 +170,13 @@ assert.ok(bundle.includes('window.NexusGetFSRSCardsSnapshot = () => JSON.stringi
   appSource.includes('const fsrsCardsSnapshot=window.NexusGetFSRSCardsSnapshot?.();') &&
   appSource.includes("workspaceEntries.push({key:'nexus.fsrs.cards.v1',value:fsrsCardsSnapshot});"),
   'FSRS memory cache must be staged inside the same durable tracker workspace transaction, not written by a second save hook');
-assert.ok(bundle.includes('saveReview = function (rating)') && bundle.includes('t.fsrs = pending.fsrs;'),
-  'a successful review must persist the computed FSRS memory state on its topic');
-assert.ok(bundle.includes('if (/^\\d{4}-\\d{2}-\\d{2}$/.test(customDue)) pending.fsrs.due = customDue;'),
-  'a user-selected due date must override the FSRS due date without discarding the memory update');
+assert.ok(appSource.includes("const fsrsReview=window.NexusFSRS&&typeof window.NexusFSRS.review==='function'") &&
+  appSource.includes('if(fsrsReview)t.fsrs=fsrsReview.fsrs;') &&
+  appSource.includes("trackerEntityPutChange('topics',t,'keep')") &&
+  appSource.includes("trackerEntityPutChange('history',reviewEntry,'prepend')"),
+  'a successful review must persist its FSRS memory update, topic schedule, and history row in one durable workspace operation');
+assert.ok(appSource.includes('if(fsrsReview&&customDueInput)fsrsReview.fsrs.due=customDueInput;'),
+  'a user-selected due date must override the FSRS due date without discarding the memory update before the durable review commit');
 assert.ok(bundle.includes('function ensureMigrated()') && bundle.includes('N.migrateTopic(t, hs)'),
   'existing review history must be available for FSRS state migration');
 assert.ok(appSource.includes('focus=window.NexusBackupRestoreUtils.sanitizeFocusState(x)'), 'saved focus timestamps must be sanitized before initializing the timer');
