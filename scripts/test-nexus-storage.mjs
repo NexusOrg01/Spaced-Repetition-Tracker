@@ -3598,9 +3598,12 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const staleGenerationRead=await loaded.api.readWorkspacePendingOperations(ownerA);
   assert.equal(staleGenerationRead.ok,false);
   assert.equal(staleGenerationRead.reason,'workspace_outbox_generation_mismatch');
+  const projectionBeforeRebind=await loaded.api.waitForWorkspaceEntitySync(ownerA);
+  assert.equal(projectionBeforeRebind.ok,true,
+    'the projection must be current before testing pending-operation generation rebinding: '+JSON.stringify(projectionBeforeRebind));
   const reboundOperations=await loaded.api.bindWorkspacePendingOperations(ownerA);
   assert.equal(reboundOperations.ok,true,
-    'an unattempted, dependency-safe workspace operation must be re-bound after a verified generation replacement');
+    'an unattempted, dependency-safe workspace operation must be re-bound after a verified generation replacement: '+JSON.stringify(reboundOperations));
   assert.equal(reboundOperations.boundCount,1,
     'generation recovery must rebind the one safe pending workspace operation');
   const reboundRead=await loaded.api.readWorkspacePendingOperations(ownerA);
