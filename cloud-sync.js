@@ -3291,7 +3291,12 @@ async function ensureClient(){
     // only a confirmed identity change is allowed to rotate and lock the workspace.
     syncDiag('auth-event',diagnosticWorkspace(),{event,hasSession:!!(newSession&&newSession.user),ownerPresent:!!localStorage.getItem(OWNER_KEY)});
     authSessionVerificationPending=true;
-    if(activeUploadScope)activeUploadScope.abort();
+    // Do not cancel an in-flight owner-scoped recovery on an unverified auth
+    // notification. Supabase can deliver delayed/null events while the actual
+    // session is still the same owner. The pending gate blocks new cloud reads,
+    // while each Delta write boundary independently calls auth.getUser() and
+    // verifies the owner. A confirmed identity change still rotates the session
+    // context and aborts the scope immediately.
     status('Account verification delayed');
     say('Checking the current account session before resuming cloud sync. Your local workspace is hidden until session ownership is verified.');
     verifyCurrentAuthSessionAfterMismatch();
