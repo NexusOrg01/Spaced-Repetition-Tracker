@@ -82,8 +82,10 @@ assert.ok(appCore.includes('window.NexusGetTrackerEntityRootForCommit=') &&
   appCore.includes('window.NexusTrackDurableSave=trackDurableSave;') &&
   appCore.includes('window.NexusPendingDurableSaveNotification=tracked;') &&
   durableTrackerSave.includes('window.NexusTrackDurableSave(storage.flush())') &&
-  durableTrackerSave.includes('durableFlush.catch(error=>{'),
-  'tracker save status and metadata roots must use the shared durable-commit gate');
+  durableTrackerSave.includes('durableFlush.catch(error=>{') &&
+  durableTrackerSave.includes("key:'nexus.fsrs.cards.v1'") &&
+  durableTrackerSave.includes("key:'nexus.fsrs.settings.v1'"),
+  'tracker, FSRS compatibility caches, and operation metadata must share the durable-commit gate');
 const topicSave=section(appCore,'function saveTopic(e){','function deleteTopic(id){');
 const reviewSave=section(appCore,'function saveReview(rating=selectedReviewRating){','function selectReviewRating(rating){');
 const undoSave=section(appCore,'function undo(){','function subjectFor(topic){');
@@ -95,10 +97,14 @@ assert.ok(topicSave.includes("save({entityChanges:[trackerEntityPutChange('topic
   'ordinary topic edits must route through the shared durable workspace save before a success toast is shown');
 assert.ok(reviewSave.includes("trackerEntityPutChange('topics',t,'keep')") &&
   reviewSave.includes("trackerEntityPutChange('history',reviewEntry,'prepend')") &&
-  reviewSave.includes('save({entityChanges:['),
-  'a review must atomically save its topic schedule and matching history row as one workspace operation');
-assert.ok(undoSave.includes('const persisted=save({replaceEntities:true});'),
-  'undo must persist the restored workspace through the same durable replacement transaction');
+  reviewSave.includes('window.NexusFSRS.review(t,rating,new Date())') &&
+  reviewSave.includes('t.fsrs=fsrsReview.fsrs') &&
+  reviewSave.includes('save({entityChanges:[') &&
+  (reviewSave.match(/save\(\{entityChanges:/g)||[]).length===1,
+  'a review, its history row, and its FSRS card must enter one durable workspace operation');
+assert.ok(undoSave.includes('const persisted=save({replaceEntities:true});') &&
+  undoSave.includes('fsrsBefore') && undoSave.includes('delete pending.topic.fsrs'),
+  'undo must restore FSRS memory together with the review and history through the same durable replacement transaction');
 assert.ok(appBackupImport.includes('save({replaceEntities:true})') &&
   appBackupImport.includes("notify('Backup restored.',true)"),
   'JSON backup import must use the durable replacement path and its gated success notification');
@@ -133,9 +139,10 @@ const durableStudyHubSave=section(studyHub,'function saveFs(entityChanges=[]){',
 assert.ok(durableStudyHubSave.includes('entityChanges:frozenEntityChanges') &&
   durableStudyHubSave.includes('trackerRoot:window.NexusGetTrackerEntityRootForCommit?.(state)') &&
   durableStudyHubSave.includes('featureRoot,replaceEntities:frozenEntityChanges===null') &&
+  durableStudyHubSave.includes("key:'nexus.fsrs.settings.v1'") &&
   durableStudyHubSave.includes('window.NexusTrackDurableSave(storage.flush())') &&
   durableStudyHubSave.indexOf('window.NexusTrackDurableSave(storage.flush())') < durableStudyHubSave.indexOf('storage.syncWorkspaceEntities('),
-  'all Study Hub saves must persist their owner-scoped operation metadata atomically and gate Saved status on IndexedDB commit');
+  'all Study Hub saves and FSRS settings must persist their owner-scoped operation metadata atomically and gate Saved status on IndexedDB commit');
 assert.ok(studyHub.includes("featureEntityPutChange('journal',entry)") &&
   studyHub.includes("featureEntityPutChange('papers',p)") &&
   studyHub.includes("featureEntityPutChange('goals',goal)") &&
@@ -161,6 +168,13 @@ assert.ok(bootstrap.includes('registerServiceWorker();') && bootstrap.includes("
 assert.ok(cloudSync.includes('await uploadScope.race(durableStorage.flush()'), 'cloud uploads must wait for the IndexedDB write queue to commit before selecting a snapshot');
 assert.ok(cloudSync.includes("{key:'nexus.fsrs.settings.v1',value:JSON.stringify(nextFeatures.fsrsSettings)}") && cloudSync.includes('NexusFSRS.setSettings(nextFeatures.fsrsSettings'), 'account hydration must persist and activate the account-scoped FSRS scheduler preferences');
 assert.ok(fsrsBundle.includes('featureState.fsrsSettings = Object.assign({}, settings)') && fsrsBundle.includes('NexusSetFeatureState(featureState'), 'changing FSRS preferences must place them in the synchronized Study Hub state');
+const fsrsSettingsSave=section(fsrsBundle,'setSettings(patch, options = {}) {','/** Validate/clean a stored card');
+assert.ok(fsrsSettingsSave.includes('const syncFeature =') && fsrsSettingsSave.includes('!syncFeature') &&
+  fsrsSettingsSave.includes('if (syncFeature)') &&
+  fsrsBundle.includes('window.NexusGetFSRSCardsSnapshot') &&
+  !fsrsBundle.includes('localStorage.setItem(CARDS_KEY') &&
+  !fsrsBundle.includes('const origSave = saveReview;'),
+  'FSRS settings and derived card cache must be staged by the workspace transaction, not written before it');
 assert.ok(!fsrsBundle.includes('fsrsEnabled') && !fsrsBundle.includes('prevInterval') && !fsrsBundle.includes('old multiplier method') && fsrsBundle.includes('N.previewButtons(t || {})'), 'FSRS-6 must be the only topic-review scheduling path; legacy enable flags cannot select the old multiplier method');
 assert.ok(fsrsBundle.includes('if (retentionControl) retentionControl.value = String(settings.request_retention)') && fsrsBundle.includes('if (maximumControl) maximumControl.value = String(settings.maximum_interval)'), 'backup/cloud-applied FSRS tuning values must refresh already-mounted controls');
 assert.ok(backupUtils.includes('function normalizeFsrsSettings') && backupUtils.includes("fsrsSettings: normalizeFsrsSettings(input.fsrsSettings"), 'backup import/export normalization must validate FSRS settings');
