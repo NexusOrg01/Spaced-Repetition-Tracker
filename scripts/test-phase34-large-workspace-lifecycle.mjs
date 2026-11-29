@@ -2856,8 +2856,7 @@ try {
           'projectionTransactionWaitDurationMs','projectionTransactionCount',
           'projectionKeyRangeWaitDurationMs','projectionRowGenerationDurationMs',
           'projectionSerializationDurationMs','workspaceRevision','projectionWorkspaceRevision',
-          'workspaceSnapshotRevision','projectionWorkspaceSnapshotRevision','projectionRebuildAttempted',
-          'projectionRebuildOk','projectionRevisionMatches']) {
+          'workspaceSnapshotRevision','projectionWorkspaceSnapshotRevision','pendingLocalChangeCount']) {
           if (Number.isSafeInteger(event[key]) && event[key] >= 0) row[key] = event[key];
         }
         for (const key of ['ok','ready','ownerVerified','timedOut','chunkDataIncluded',
@@ -2869,12 +2868,12 @@ try {
           'remoteReadbackVerified','remoteSnapshotPresent','remoteUpdatedAtMatchesState',
           'remotePayloadShapeValid','remotePayloadDeltaMarkerMatches','remoteManifestDeltaMarkerMatches',
           'manifestDeltaMarker','payloadDeltaMarkerBeforeRestore','payloadDeltaMarkerAfterRestore',
-          'deltaMarkerRestored']) {
+          'deltaMarkerRestored','projectionRebuildAttempted','projectionRebuildOk','projectionRevisionMatches']) {
           if (typeof event[key] === 'boolean') row[key] = event[key];
         }
         for (const key of ['recoveryStep','progressPhase','failureReason','recoveryReason','syncMode',
           'failureStage','failureCode','failureName','failureStore','failureTransactionMode','failureTransactionOutcome',
-          'reason','triggerReason','projectionRebuildFailureStage','projectionRebuildFailureReason']) {
+          'reason','triggerReason','event','projectionRebuildFailureStage','projectionRebuildFailureReason']) {
           if (typeof event[key] === 'string') row[key] = event[key];
         }
         return row;
