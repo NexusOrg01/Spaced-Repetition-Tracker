@@ -1632,7 +1632,7 @@ assert.equal((await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,1000
         assert.equal(error.nexusEntityProjectionFailureReason,'cancelled',
           'post-commit cancellation must not be classified as an IndexedDB write failure');
         assert.notEqual(error.nexusEntityProjectionFailureReason,'indexeddb-write-failed');
-        assert.equal(error.nexusEntityProjectionFailureStore,undefined,
+        assert.equal(error.nexusEntityProjectionFailureStore,null,
           'cancellation must not carry a synthetic failed-transaction store attribution');
         return true;
       },
