@@ -738,6 +738,11 @@ assert.equal(await loaded.api.acknowledgeWorkspaceEntityOutbox('entity-owner-a',
   const pruneQueryStart=idb.rangeQueries.length;
   const resumedMigration=await loaded.api.migrateWorkspaceEntities('entity-owner-a',expandedState,afterChanges.featureState,
     {expectedRevision:loaded.api.getStatus().revision});
+  assert.equal(resumedMigration.pruneScheduled,true,
+    'publishing a replacement generation must schedule stale-generation cleanup outside the sync critical path');
+  const resumedPrune=await loaded.api.waitForWorkspaceEntityPrune('entity-owner-a',resumedMigration.generation);
+  assert.notEqual(resumedPrune.failed,true,
+    'background inactive-generation cleanup must finish without deleting the active generation');
   const pruneQueries=idb.rangeQueries.slice(pruneQueryStart).filter(query=>
     query.store==='workspaces'&&query.lower&&query.lower.startsWith('workspace-entity:entity-owner-a:'));
   assert.ok(pruneQueries.length>=2,
@@ -748,14 +753,14 @@ assert.equal(await loaded.api.acknowledgeWorkspaceEntityOutbox('entity-owner-a',
   assert.ok(pruneQueries.every(query=>query.upper<=resumedActivePrefix||
     query.lower>=resumedActivePrefix+'\uffff'),
     'inactive-generation cleanup must never scan the newly published active generation');
-  assert.ok(resumedMigration.pruneRowsScanned>=resumedMigration.prunedRows,
-    'cleanup diagnostics must count at least every row that was removed');
-  assert.ok(resumedMigration.pruneDurationMs>=0&&resumedMigration.writeDurationMs>=0,
-    'projection write and cleanup phase timings must be finite non-negative durations');
+  assert.ok(resumedPrune.scanned>=resumedPrune.removed,
+    'background cleanup must count at least every row that was removed');
+  assert.ok(resumedPrune.durationMs>=0&&resumedMigration.writeDurationMs>=0,
+    'projection write and background cleanup timings must be finite non-negative durations');
   assert.ok(resumedMigration.batchCount>=2,
     'the migration report must count its bounded 8,000-row write batches');
-  assert.ok(resumedMigration.prunedRows>=400,
-    'a successful replacement must prune the interrupted hidden generation in bounded batches');
+  assert.ok(resumedPrune.removed>=400,
+    'a successful replacement must prune the interrupted hidden generation in bounded background batches');
   assert.equal(resumedMigration.prunedOutboxRows,0,
     'a projection replacement must never retire outbox rows; completed operations are removed only by explicit acknowledgement');
   assert.equal((await loaded.api.readWorkspaceEntityOutbox('entity-owner-a',0,10)).length,0,
