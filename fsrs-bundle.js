@@ -273,11 +273,12 @@
     settings: () => Object.assign({}, settings),
     setSettings(patch, options = {}) {
       settings = normalizeSettings({ ...settings, ...(patch && typeof patch === "object" ? patch : {}) });
+      let saved = true;
       const syncFeature = options.syncFeature !== false &&
         typeof root.NexusGetFeatureState === "function" &&
         typeof root.NexusSetFeatureState === "function";
       if (options.persist !== false && !syncFeature) {
-        try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) {}
+        try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) { saved = false; }
       }
       sched = build();
       // Backup/cloud restores can change scheduler settings after the controls
@@ -291,7 +292,6 @@
       // FSRS configuration belongs to the workspace, not only this browser.
       // A caller applying a remote/backup snapshot can suppress this reverse-sync
       // to avoid a second feature-state save while the atomic workspace is committing.
-      let saved = true;
       if (syncFeature) {
         try {
           const featureState = root.NexusGetFeatureState();
