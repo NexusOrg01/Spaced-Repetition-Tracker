@@ -1198,20 +1198,38 @@ try {
   const initialSnapshotParse = initialEvents.slice().reverse().find(event =>
     event.stage === 'cloud-snapshot-parse'
   ) || null;
-  // Bind the terminal verification event to the authenticated initialization
-  // started by this sign-in. A first-time large restore may hit the bounded
-  // initialization deadline, leave a truthful local-ready/unverified state, and
-  // then reach Synced through the scheduled Delta retry. Do not mistake that
-  // expected two-stage path for a missing success event or require the first
-  // initialization attempt itself to finish successfully.
-  const initialInitializationStarted = initialEvents.slice().reverse().find(event =>
-    event.stage === 'initialize-start' && event.hasSession === true
+  // Bind verification to the first authenticated initialization initiated by
+  // this sign-in, rather than the most recent start in the event buffer. A
+  // duplicate auth notification or scheduled retry can begin another lifecycle
+  // after the first attempt has already emitted its terminal event; selecting
+  // that later start would incorrectly make the successful first verification
+  // appear missing.
+  const initialInitializationStarted = initialEvents.find(event =>
+    event.stage === 'initialize-start' &&
+    event.hasSession === true &&
+    Date.parse(event.at) >= initialAccountStartedAt
   ) || null;
   const initialVerification = initialEvents.find(event =>
     event.stage === 'initial-sync-verification' &&
     initialInitializationStarted &&
     Date.parse(event.at) >= Date.parse(initialInitializationStarted.at)
   ) || null;
+  console.log('DLA09B_INITIALIZATION_TIMELINE=' + JSON.stringify({
+    signInStartedAt: initialAccountStartedAt,
+    starts: initialEvents.filter(event => event.stage === 'initialize-start').map(event => ({
+      at: event.at,
+      hasSession: event.hasSession === true
+    })),
+    verifications: initialEvents.filter(event => event.stage === 'initial-sync-verification').map(event => ({
+      at: event.at,
+      durationMs: event.durationMs,
+      ok: event.ok === true,
+      ready: event.ready === true,
+      timedOut: event.timedOut === true
+    })),
+    selectedStartAt: initialInitializationStarted && initialInitializationStarted.at,
+    selectedVerificationAt: initialVerification && initialVerification.at
+  }));
   const initialWatchdog = initialEvents.find(event =>
     event.stage === 'initialize-status-watchdog' &&
     initialInitializationStarted &&
