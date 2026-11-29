@@ -3283,12 +3283,22 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
   const commitAndSync=async(api,queueApi,storage,owner,state,features,changes,replace=false,extraOptions={})=>{
     const staged=stageWorkspaceCommit(api,queueApi,storage,owner,state,features,changes,replace,extraOptions);
     await staged.result.durablePromise;
-    const sync=await api.syncWorkspaceEntities(owner,changes,{
-      trackerRoot:staged.roots.trackerRoot,featureRoot:staged.roots.featureRoot,
-      trackerSnapshotJson:JSON.stringify(state),featureSnapshotJson:JSON.stringify(features),
-      replace,durablePromise:staged.result.durablePromise
-    });
-    return {...staged,sync};
+    let sync=null,syncError=null;
+    try{
+      sync=await api.syncWorkspaceEntities(owner,changes,{
+        trackerRoot:staged.roots.trackerRoot,featureRoot:staged.roots.featureRoot,
+        trackerSnapshotJson:JSON.stringify(state),featureSnapshotJson:JSON.stringify(features),
+        replace,durablePromise:staged.result.durablePromise
+      });
+    }catch(error){
+      // A full replacement must not bypass DLA-09's receipt-bound recovery
+      // boundary when older entity-change groups are still parked. The local
+      // snapshot/legacy queue/workspace envelope already committed atomically;
+      // projection replay stays blocked until protected recovery reconciles it.
+      if(!error||error.code!=='NEXUS_PENDING_OUTBOX_REQUIRES_RECOVERY')throw error;
+      syncError=error;
+    }
+    return {...staged,sync,syncError,projectionSyncBlocked:!!syncError};
   };
   const switchOwner=async(api,storage,owner,state,features)=>{
     const cards=Object.fromEntries((state.topics||[]).filter(topic=>topic&&topic.fsrs)
@@ -3558,11 +3568,27 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     const outbox=await reloaded.api.readWorkspacePendingOperations(ownerD);
     const workspace=await reloaded.api.getWorkspace(ownerD);
     const projection=await reloaded.api.readWorkspaceEntities(ownerD);
-    assert.equal(outbox.ok,true,label+' must expose its durable owner-scoped operation outbox');
-    assert.equal(outbox.operations.length,1,label+' must leave one unresolved latest operation');
-    const operation=outbox.operations[0];
+    const rawOperations=Array.from(getReloadedOutboxRows().values())
+      .filter(row=>row&&row.kind==='workspace-operation'&&row.ownerId===ownerD&&row.deliveryState!=='acknowledged');
+    assert.equal(rawOperations.length,1,label+' must retain exactly one unresolved latest durable operation envelope');
+    const operation=rawOperations[0];
+    if(staged.projectionSyncBlocked){
+      assert.equal(staged.syncError.code,'NEXUS_PENDING_OUTBOX_REQUIRES_RECOVERY',
+        label+' may defer only the explicit DLA-09 pending-outbox recovery guard');
+      assert.equal(outbox.ok,false,label+' must not expose a stale projection as replayable');
+      assert.equal(outbox.reason,'workspace_outbox_projection_stale',
+        label+' must remain fenced until the protected recovery path makes the projection current');
+      assert.equal(outbox.operations.length,1,label+' must retain the blocked operation for later recovery');
+      assert.equal(outbox.operations[0].operationId,operation.operationId,
+        label+' fail-closed read must identify the exact retained envelope');
+    }else{
+      assert.equal(outbox.ok,true,label+' must expose its durable owner-scoped operation outbox');
+      assert.equal(outbox.operations.length,1,label+' must leave one unresolved latest operation');
+      assert.equal(outbox.operations[0].operationId,operation.operationId,
+        label+' readable outbox must identify the exact retained envelope');
+    }
     assert.equal(operation.operationId,staged.result.operation.operationId,label+' operation ID must be stable across the commit result and outbox');
-    assert.equal(pending?.operationId,operation.operationId,label+' legacy snapshot queue must identify the same operation');
+    assert.equal(pending?.operationId,operation.operationId,label+' legacy snapshot queue must identify the same accepted save');
     assert.equal(pending?.ownerUserId,ownerD,label+' legacy snapshot queue must remain owner-scoped');
     assert.equal(operation.ownerId,ownerD,label+' versioned envelope must remain owner-scoped');
     assert.equal(Boolean(operation.replaceEntities),replace,label+' must preserve the expected delta/replacement mode');
@@ -3571,6 +3597,7 @@ console.log('Nexus IndexedDB storage tests passed: safe migration/retry, auth is
     assert.match(operation.requestHash||'',/^[a-f0-9]{64}$/,label+' must retain a stable request hash');
     assert.equal(operation.workspaceRevision,workspace.workspaceRevision,label+' envelope must bind to the committed workspace revision');
     assert.equal(operation.generation,projection.generation,label+' envelope must bind to the active projection generation');
+    assert.equal(operation.deliveryState,'pending',label+' must remain pending rather than being falsely acknowledged while projection recovery is blocked');
     const normalizeJson=value=>JSON.parse(JSON.stringify(value));
     assert.deepEqual(normalizeJson(workspace.state),normalizeJson(operation.payload.state),label+' workspace snapshot and operation envelope must commit the same normalized tracker state');
     assert.deepEqual(normalizeJson(workspace.featureState),normalizeJson(operation.payload.featureState),label+' workspace snapshot and operation envelope must commit the same normalized Study Hub state');
