@@ -984,8 +984,17 @@ async function applyRemote(payload,ownerId,serverVersion){
    deferProjectionToUpload:true,clearPendingEntityHydration:true
   });
   if(ownerId&&window.NexusOfflineSyncQueue){
+   const queue=window.NexusOfflineSyncQueue;
+   // applyWorkspaceSnapshot renders before this restore returns, but the account
+   // workspace remains locked until ready=true below. Archive any pending snapshot
+   // produced during that render: it predates user access and is superseded by this
+   // verified cloud restore. The old payload remains in the local archive.
+   const pendingDuringRestore=typeof queue.getPending==='function'
+    ?queue.getPending(localStorage,ownerId):null;
+   if(pendingDuringRestore&&typeof queue.archive==='function')
+    queue.archive(localStorage,ownerId,'verified-cloud-restore');
    const appliedFeatures=window.NexusGetFeatureState?window.NexusGetFeatureState():{};
-   window.NexusOfflineSyncQueue.rememberBase(localStorage,ownerId,{state,featureState:appliedFeatures},serverVersion||null);
+   queue.rememberBase(localStorage,ownerId,{state,featureState:appliedFeatures},serverVersion||null);
   }
   await flushDurableLocalWrites();
   ready=true;
